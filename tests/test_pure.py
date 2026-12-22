@@ -490,3 +490,111 @@ def test_settings_rejects_non_finite_numbers(tmp_path, value):
     state = sm.SharedPlaybackState()
     sm.apply_saved_settings(path, state)
     assert state.brightness == 65, "a non-finite value must be ignored, not applied"
+
+
+# ── default contrast accent & custom slate ───────────────────────────
+
+def test_default_accent_is_contrast():
+    state = sm.SharedPlaybackState()
+    assert state.accent_name == "contrast"
+    assert state.accent_color == state.contrast_accent_color
+
+
+def test_apply_media_accent_updates_contrast_and_auto():
+    from PIL import Image
+    red = Image.new("RGB", (64, 64), (210, 25, 25))
+    state = sm.SharedPlaybackState()
+    sm._apply_media_accent(state, red, None)
+    r, g, b = state.accent_color
+    assert max(g, b) > r, "contrast default should shift away from red"
+
+    state.accent_name = "auto"
+    sm._apply_media_accent(state, red, None)
+    r, g, b = state.accent_color
+    assert r > g and r > b, "auto should match red cover"
+
+
+# ── night dimming schedule ───────────────────────────────────────────
+
+@pytest.mark.parametrize("now_min,start,end,expected", [
+    (23 * 60, "22:00", "07:00", True),
+    (2 * 60, "22:00", "07:00", True),
+    (6 * 60 + 59, "22:00", "07:00", True),
+    (7 * 60, "22:00", "07:00", False),
+    (12 * 60, "22:00", "07:00", False),
+    (22 * 60, "22:00", "07:00", True),
+    (14 * 60, "09:00", "17:00", True),
+    (8 * 60 + 59, "09:00", "17:00", False),
+    (17 * 60, "09:00", "17:00", False),
+    (12 * 60, "08:00", "08:00", False),
+    (12 * 60, "bad", "07:00", False),
+])
+def test_is_in_time_window(now_min, start, end, expected):
+    assert sm.is_in_time_window(now_min, start, end) is expected
+
+
+def test_effective_target_brightness_respects_schedule():
+    import datetime as dt
+    state = sm.SharedPlaybackState(
+        brightness=70, night_dim_enabled=True,
+        night_dim_start="22:00", night_dim_end="07:00", night_dim_brightness=15,
+    )
+    assert sm.effective_target_brightness(state, dt.datetime(2026, 1, 1, 23, 30)) == 15
+    assert sm.effective_target_brightness(state, dt.datetime(2026, 1, 1, 14, 0)) == 70
+    state.night_dim_enabled = False
+    assert sm.effective_target_brightness(state, dt.datetime(2026, 1, 1, 23, 30)) == 70
+
+
+# ── Ken Burns pan & text threshold ───────────────────────────────────
+
+def test_render_full_art_pan_animates_across_phases():
+    from PIL import Image, ImageDraw
+    # Wide striped cover so panning visibly moves pixels
+    art = Image.new("RGB", (120, 60), (0, 0, 0))
+    d = ImageDraw.Draw(art)
+    for x in range(0, 120, 10):
+        d.rectangle((x, 0, x + 4, 59), fill=(x * 2 % 255, 180, 255 - (x * 2 % 255)))
+    f1 = sm.render_full_art(art, 64, pan=True, pan_phase=0.0)
+    f2 = sm.render_full_art(art, 64, pan=True, pan_phase=6.0)
+    assert f1.size == (64, 64) and f2.size == (64, 64)
+    assert f1.tobytes() != f2.tobytes(), "Ken Burns pan must move across phases"
+
+    static = sm.render_full_art(art, 64, pan=False, pan_phase=0.0)
+    assert static.getpixel((32, 2)) == (0, 0, 0), "pan=False keeps letterboxing"
+
+
+def test_set_text_threshold_affects_draw_text_batch():
+    from PIL import Image
+    font = sm.get_font(9)
+    try:
+        sm.set_text_threshold(10)
+        low = Image.new("RGB", (40, 20), (0, 0, 0))
+        sm.draw_text_batch(low, [((2, 2), "Hello")], font, (255, 255, 255), crisp=True)
+
+        sm.set_text_threshold(250)
+        high = Image.new("RGB", (40, 20), (0, 0, 0))
+        sm.draw_text_batch(high, [((2, 2), "Hello")], font, (255, 255, 255), crisp=True)
+
+        low_lit = sum(1 for p in low.tobytes() if p > 0)
+        high_lit = sum(1 for p in high.tobytes() if p > 0)
+        assert low_lit > high_lit
+    finally:
+        sm.set_text_threshold(sm.CRISP_THRESHOLD)
+
+
+def test_callback_server_rejects_missing_code_without_clobbering():
+    import urllib.error
+    import urllib.request
+    cb = sm.LocalCallbackServer("127.0.0.1", 0, "/callback", "state123")
+    port = cb.server.server_address[1]
+    t = threading.Thread(target=cb.server.serve_forever, daemon=True)
+    t.start()
+    try:
+        cb.code = "existing-valid-code"
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/callback?state=state123", timeout=5)
+        assert exc.value.code == 400
+        assert cb.code == "existing-valid-code"
+    finally:
+        cb.server.shutdown()
+        cb.server.server_close()

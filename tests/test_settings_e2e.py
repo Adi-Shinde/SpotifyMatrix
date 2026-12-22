@@ -201,3 +201,96 @@ def test_interactive_cli_override_and_service_saved_precedence(tmp_path, monkeyp
     assert sm.create_playback_state(sm.build_parser().parse_args(argv)).brightness == 65
     argv.append("--prefer-saved-settings")
     assert sm.create_playback_state(sm.build_parser().parse_args(argv)).brightness == 42
+
+
+def test_night_dim_validation_persistence_and_reset(panel):
+    request, path, state, _ = panel
+    assert request("/api/night-dim", {"start": "25:99"})[0] == 400
+    assert request("/api/night-dim", {"enabled": "yes"})[0] == 400
+    assert request("/api/night-dim", {"brightness": "bad"})[0] == 400
+    clamped_status, clamped_data = request("/api/night-dim", {"brightness": 0})
+    assert clamped_status == 200 and clamped_data["brightness"] == 1
+
+    status, data = request("/api/night-dim", {
+        "enabled": True, "start": "23:15", "end": "06:30", "brightness": 12,
+    })
+    assert status == 200 and data["saved"] is True
+    assert data["enabled"] is True and data["brightness"] == 12
+
+    restored = sm.SharedPlaybackState()
+    assert sm.apply_saved_settings(path, restored)
+    assert restored.night_dim_enabled is True
+    assert restored.night_dim_start == "23:15"
+    assert restored.night_dim_end == "06:30"
+    assert restored.night_dim_brightness == 12
+
+    assert request("/api/reset", {})[1]["saved"] is True
+    after_reset = request("/api/state")[1]
+    assert after_reset["accent_name"] == "contrast"
+    assert after_reset["night_dim_enabled"] is False
+
+
+def test_custom_slate_updates_contrast_accent(panel):
+    request, path, state, _ = panel
+    status, data = request("/api/custom-media", {"image_base64": media()})
+    assert status == 200 and data["saved"] is True
+    st = request("/api/state")[1]
+    assert st["accent_name"] == "contrast"
+    r, g, b = st["accent_rgb"]
+    assert max(g, b) > r, "contrast accent for red slate should shift away from red"
+
+
+def test_optional_web_pin_gating(tmp_path):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    args = sm.build_parser().parse_args([
+        "--settings", str(tmp_path / "settings.json"), "--web-pin", "4321",
+    ])
+    class Display:
+        def set_brightness(self, value):
+            pass
+    server = sm.start_control_server(port, sm.SharedPlaybackState(), threading.Lock(), Display(), args)
+    assert server is not None
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # Unauthenticated API returns 401
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"{base}/api/state", timeout=5)
+        assert exc.value.code == 401
+
+        # Unauthenticated HTML returns unlock page
+        with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+            assert b"Enter PIN" in resp.read()
+
+        # Wrong PIN fails with 401
+        bad_req = urllib.request.Request(
+            f"{base}/api/login", data=json.dumps({"pin": "0000"}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(bad_req, timeout=5)
+        assert exc.value.code == 401
+
+        # Correct PIN returns Set-Cookie and unlocks API
+        ok_req = urllib.request.Request(
+            f"{base}/api/login", data=json.dumps({"pin": "4321"}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST",
+        )
+        with urllib.request.urlopen(ok_req, timeout=5) as resp:
+            assert resp.status == 200
+            cookie = resp.headers.get("Set-Cookie", "").split(";", 1)[0]
+        assert cookie.startswith("matrix_pin=")
+
+        authed_req = urllib.request.Request(f"{base}/api/state", headers={"Cookie": cookie})
+        with urllib.request.urlopen(authed_req, timeout=5) as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read())["accent_name"] == "contrast"
+
+        # Header X-Matrix-Pin also works
+        hdr_req = urllib.request.Request(f"{base}/api/state", headers={"X-Matrix-Pin": "4321"})
+        with urllib.request.urlopen(hdr_req, timeout=5) as resp:
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()

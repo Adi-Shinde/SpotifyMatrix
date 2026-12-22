@@ -25,7 +25,9 @@ This README serves as a brief summary. For full instructions on setup, installat
 - **🎹 Instrumental Detection** — Displays a beautiful pulsing audio bars visualizer for instrumental tracks instead of a generic "no lyrics" message.
 - **🖼️ Album Art Mode** — The cover filling all 64×64 with a hairline progress bar, optionally with a slow Ken Burns drift.
 - **🌌 Ambient Idle Screens** — Choose what fills the panel when nothing is playing: Clock (the original), Plasma, Matrix Rain, Starfield, Game of Life, Fireplace, or cycle through them.
-- **🎨 Accent Color Themes** — Restyle the matrix and web UI from 7 curated colors, a full custom picker, or **Auto**, which follows the album art.
+- **🎨 Accent Color Themes** — Automatically defaults to **Contrast** (picks a high-contrast complementary color from the active album art, episode cover, or Custom Slate image), plus 7 curated presets, a custom picker, or **Album Art** match.
+- **🌙 Quick Brightness & Night Dimming** — One-tap brightness presets (`15%`, `35%`, `65%`, `90%`), smooth brightness easing, no-flash boot brightness, and an optional overnight **Night Dimming** schedule.
+- **🔒 Optional Web PIN & Public-Wi-Fi Access** — Set `WEB_PIN` (or `--web-pin`) to lock the dashboard, and use **Tailscale Serve** (`https://matrixspot.<tailnet>.ts.net`) to control the Pi from your phone/laptop even on public/campus Wi-Fi that blocks local LAN access.
 - **🕐 Clock Mode** — A crisp digital clock with date, day, and a sweeping seconds indicator.
 - **🖼️ Custom Slate Canvas** — A built-in WYSIWYG editor on the web panel to upload images/GIFs, overlay text, and cast it instantly to the matrix.
 - **📺 Live Preview** — See exactly what the LED panel is showing, in the web UI, without standing over the device.

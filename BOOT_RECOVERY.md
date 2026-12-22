@@ -28,10 +28,11 @@ dead card. Recover it with the steps below.
    format the *other* partition; Windows cannot read the Linux root and asking
    to format it is normal. **Never accept that prompt.**
 3. Look for a backup this project made:
-   - `cmdline.txt.matrixbak`
-   - `config.txt.matrixbak`
+   - `cmdline.txt.matrix-local.bak` *(created by the current Python boot-file script and `RUN_ON_PI_LOCAL.md`)*
+   - `config.txt.matrix-local.bak`
+   - *(Older builds/guides used `cmdline.txt.matrixbak` and `config.txt.matrixbak`.)*
 
-   If they exist, copy each over the live file (`cmdline.txt.matrixbak` →
+   If they exist, copy each over the live file (e.g., `cmdline.txt.matrix-local.bak` →
    `cmdline.txt`). That is the whole fix — eject and boot.
 4. If there is no backup, open `cmdline.txt` in a real text editor
    (**Notepad++ or VS Code — not Windows Notepad**) and check that it is:
@@ -92,12 +93,29 @@ when the Pi still boots but something is misbehaving.
 
 ## Is `isolcpus=3` worth it at all?
 
-Honestly: probably not, on its own. It removes core 3 from the Linux
-scheduler, and unless something is explicitly pinned to that core, you have
-taken a quarter of the CPU away and given it to nobody. That is why the
-service now also gets `CPUAffinity=3` — the two only make sense as a pair.
+Yes — on its own, **without** `CPUAffinity=3`. The `rpi-rgb-led-matrix`
+library detects isolated core 3 and pins its own realtime `SCHED_FIFO` refresh
+thread (`FF 99`) there automatically (`lib/gpio.cc` `Timers::Init()` and
+`lib/thread.cc`).
 
-If you would rather not touch boot files again, skip the anti-flicker option
-entirely. Disabling onboard audio is the part that genuinely helps PWM timing,
-and the flicker difference from core isolation is small. The script now skips
-core isolation automatically on any Pi reporting fewer than four cores.
+> **Do NOT add `CPUAffinity=3` to `spotifymatrix.service`.** An earlier
+> version of this doc recommended pairing `isolcpus=3` with `CPUAffinity=3`.
+> That assumption was wrong: systemd's `CPUAffinity=` constrains **every**
+> thread in the process, dragging the Python renderer, web server, and Spotify
+> poller onto core 3 to compete with the realtime refresh thread, which makes
+> flicker *worse*. See `spotifymatrix.service.template` and
+> [userguidefinal.md Chapter 7](userguidefinal.md#chapter-7-flicker--performance-tuning).
+
+Keep `isolcpus=3` in `cmdline.txt` (on 4-core Pis) and leave `CPUAffinity=`
+unset. Confirm one `FF 99` thread sits alone on core 3 with:
+
+```bash
+PI_PID="$(systemctl show -p MainPID --value spotifymatrix.service)"
+ps -L -p "$PI_PID" -o pid,tid,cls,rtprio,psr,comm
+```
+
+If you would rather not touch boot files, disabling onboard audio
+(`dtparam=audio=off` — plus `blacklist snd_bcm2835` in
+`/etc/modprobe.d/spotifymatrix-audio.conf` and `sudo update-initramfs -u` on
+Debian 13 Trixie if `lsmod | grep '^snd_bcm2835'` still shows it) is the part
+that genuinely prevents PWM conflicts.

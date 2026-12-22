@@ -2,10 +2,11 @@
 
 The definitive guide for building, running and maintaining the Spotify Matrix display.
 
-**Chapter 1 was rebuilt from scratch on 2026-09-07** by doing a real end-to-end
-install on a freshly reformatted SD card. Every command in it was actually run
-and verified. Several steps in the previous version of this guide were wrong or
-had gone stale — those are called out inline so you do not repeat them.
+**Chapter 1 was rebuilt from scratch on 2026-09-07** and **re-verified end-to-end
+on 2026-12-22** via Raspberry Pi Connect (Remote Shell) on a freshly flashed
+SD card. Every command in it was actually run and verified. Several steps in
+older versions of this guide were wrong or had gone stale — those are called
+out inline so you do not repeat them.
 
 ## Table of Contents
 
@@ -21,9 +22,11 @@ had gone stale — those are called out inline so you do not repeat them.
 
 ## Chapter 1: Full Build From a Blank SD Card
 
-Verified against: **Raspberry Pi Zero 2 W**, **Raspberry Pi OS Lite 64-bit
-(Debian 13 "trixie")**, kernel **6.18.39**, 64x64 panel on an Adafruit RGB
-Matrix HAT.
+Verified against: **Raspberry Pi Zero 2 W Rev 1.0**, **Raspberry Pi OS 64-bit
+(Debian 13 "trixie")**, Python **3.13.5**, kernel **6.18.65+rpt-rpi-v8**
+(originally verified on kernel 6.18.39), `rgbmatrix-0.0.1+20260125`
+(`hzeller/rpi-rgb-led-matrix` commit `6d137a4`), 64x64 panel on an Adafruit RGB
+Matrix HAT/Bonnet.
 
 Total time is roughly 60–90 minutes, most of it waiting. **The single most
 important rule: never Ctrl+C a step because it looks stuck.** See
@@ -66,6 +69,21 @@ ssh adi@matrixspot.local
 > If `matrixspot.local` will not resolve, mDNS has not come up yet. Find the Pi
 > on your router's device list, or run `arp -a` and look for its IP, then use
 > `ssh adi@<ip>`. Resolution usually recovers on its own within a few minutes.
+
+#### Non-private / campus / public Wi-Fi (Raspberry Pi Connect)
+
+If shared Wi-Fi isolates clients so local SSH (`ssh adi@matrixspot.local`) cannot
+reach the Pi, use **Raspberry Pi Connect** (`https://connect.raspberrypi.com`):
+
+1. Enable **Raspberry Pi Connect** during imaging (or once via a phone hotspot
+   or mini-HDMI + keyboard: `sudo apt update && sudo apt install -y rpi-connect-lite && rpi-connect on && rpi-connect signin`).
+2. Open `https://connect.raspberrypi.com` in your browser, select `matrixspot`,
+   and open **two Remote shell tabs** — never Screen sharing:
+   - **Tab 1 (`Main`)**: run setup commands one block at a time.
+   - **Tab 2 (`Monitor`)**: watch background logs (`tail`, `ps`, `free -h`, `journalctl`)
+     and run `curl` for the Spotify OAuth callback in Step 9.
+3. With Raspberry Pi Connect, you do **not** need Step 3's SSH keys or Step 9's
+   `ssh -L 8888:...` tunnel.
 
 ### Step 3 — Set up SSH key authentication
 
@@ -128,6 +146,13 @@ free -h
 line is what makes it survive reboots. During the real build this swapfile peaked
 at over 500 MB in use during the compile — without it that step fails.
 
+> **Want extra headroom (4 GB swap)?** On a 32 GB card you can allocate `4G`
+> instead of `1G` (`sudo fallocate -l 4G /swapfile`), which gives **`Swap: 4.4Gi`**
+> and leaves ~19 GB free on `/`. If resizing a live swapfile while another job
+> is running, temporarily enable `/swapfile.tmp` (`1G`) first so swap never
+> drops to zero during `swapoff /swapfile`, then remove `/swapfile.tmp` once
+> the new `4G` `/swapfile` is active.
+
 ### Step 5 — Update the OS
 
 ```bash
@@ -149,13 +174,17 @@ ps -p $(pgrep -f 'apt full-upgrade' | head -1) -o pid,etime,pcpu,stat,cmd
 Nonzero `%CPU`, or a `D`/`S` state with elapsed time climbing, means it is
 alive. High `wa` (I/O wait) in `top` just means it is swapping, not hung.
 
-To make it immune to a dropped SSH session entirely:
+To make it immune to a dropped SSH session or browser Remote Shell tab — **and
+to prevent `sudo`'s 15-minute timestamp from expiring between `apt` commands** —
+wrap the entire chain inside a **single `sudo bash -c`** call with an exit-code
+sentinel:
 
 ```bash
-nohup sudo apt full-upgrade -y > ~/upgrade.log 2>&1 &
-disown
-tail -f ~/upgrade.log      # Ctrl+C stops watching, not the upgrade
+rm -f ~/upgrade.rc ~/upgrade.log
+nohup sudo bash -c 'apt update && DEBIAN_FRONTEND=noninteractive apt full-upgrade -y && DEBIAN_FRONTEND=noninteractive apt install -y git build-essential python3-dev python3-venv python3-pip curl nano fonts-dejavu-core; echo $? > "$HOME/upgrade.rc"' > ~/upgrade.log 2>&1 </dev/null &
 ```
+
+Check progress from a second tab (`tail -n 20 ~/upgrade.log; echo "RC=$(cat ~/upgrade.rc 2>/dev/null || echo RUNNING)"`). Do not proceed until `RC=0`.
 
 A kernel upgrade may reboot the Pi on its own, which will drop your session.
 That is expected. Reconnect after ~60 seconds.
@@ -170,7 +199,7 @@ sudo apt --fix-broken install -y
 ### Step 6 — Dependencies, repo, virtualenv
 
 ```bash
-sudo apt install -y git build-essential python3-dev python3-venv python3-pip
+sudo apt install -y git build-essential python3-dev python3-venv python3-pip curl nano fonts-dejavu-core
 mkdir -p ~/Documents
 cd ~/Documents
 git clone https://github.com/Adi-Shinde/SpotifyMatrix.git
@@ -184,12 +213,14 @@ works.** Wait for the prompt to return:
 python3 -m venv .venv
 ```
 
-```bash
-source .venv/bin/activate
-pip install -r requirements.txt
-```
+Install Python dependencies using the explicit `.venv/bin/python3` path (avoids
+accidentally installing into system Python or hitting PEP 668):
 
-Your prompt should now be prefixed with `(.venv)`.
+```bash
+.venv/bin/python3 -m pip install --upgrade pip
+.venv/bin/python3 -m pip install -r requirements.txt
+.venv/bin/python3 -c "from PIL import Image; from dotenv import load_dotenv; print('Python dependencies OK')"
+```
 
 ### Step 7 — Build the LED matrix library
 
@@ -206,17 +237,26 @@ pip-installable from PyPI.
 > `pyproject.toml` at the **repository root**. The correct command is
 > `pip install .` from that root.
 
-With the venv still active:
+Use `CMAKE_BUILD_PARALLEL_LEVEL=1` so the C++ compile stays within Zero 2 W RAM
+(even with swap, single-job avoids thrashing/OOM):
 
 ```bash
 cd ~/Documents
 git clone https://github.com/hzeller/rpi-rgb-led-matrix.git
 cd rpi-rgb-led-matrix
-pip install .
+CMAKE_BUILD_PARALLEL_LEVEL=1 "$HOME/Documents/SpotifyMatrix/.venv/bin/python3" -m pip install .
 ```
 
-This is the slowest step in the whole build — **15–20 minutes** on a Zero 2 W,
-with load average climbing past 10 and heavy swap use. It prints
+To run it immune to a dropped Remote Shell / SSH tab:
+
+```bash
+rm -f ~/rgbmatrix_build.rc ~/rgbmatrix_build.log
+nohup bash -c 'cd "$HOME/Documents/rpi-rgb-led-matrix" && CMAKE_BUILD_PARALLEL_LEVEL=1 "$HOME/Documents/SpotifyMatrix/.venv/bin/python3" -m pip install .; echo $? > "$HOME/rgbmatrix_build.rc"' > "$HOME/rgbmatrix_build.log" 2>&1 </dev/null &
+```
+
+This is the slowest step in the whole build — **8–20 minutes** on a Zero 2 W
+(verified ~8 minutes with `4G` swap; peaked at ~354 MB swap used during
+`bindings/python/rgbmatrix/core.cpp`). It prints
 `Building wheel for rgbmatrix (pyproject.toml): still running...` repeatedly.
 That is progress, not a hang. `cmake`, `ninja` and `cython` are fetched
 automatically as build dependencies; you do not need to apt-install them.
@@ -261,7 +301,7 @@ Spotify requires a human to click **Agree** once. The Pi has no browser, so the
 callback is tunnelled to your laptop.
 
 **Window B** — open this first, in a separate PowerShell window, and leave it
-running untouched:
+running untouched *(private Wi-Fi with SSH only)*:
 
 ```powershell
 ssh -L 8888:127.0.0.1:8888 adi@matrixspot.local
@@ -276,6 +316,22 @@ cd ~/Documents/SpotifyMatrix
 
 It prints a `https://accounts.spotify.com/authorize...` link. Copy it into your
 laptop browser, log in, click **Agree**.
+
+#### If using Raspberry Pi Connect (no SSH tunnel)
+
+1. Run `.venv/bin/python3 spotify_matrix.py --auth-only --no-browser 2>&1 | tee /tmp/auth_url.log`
+   in **Tab 1** and leave it running.
+2. Open the printed `https://accounts.spotify.com/authorize...` link in your
+   laptop browser, log in, and click **Agree**.
+3. The browser redirects to `http://127.0.0.1:8888/callback?code=...&state=...`
+   and shows **"This site can't be reached"** — that is expected. **Do NOT
+   refresh the tab.** Copy the **entire** URL from the address bar.
+4. Paste it into **Tab 2** (a **free** shell tab — **NOT** Tab 1, where
+   `--auth-only` is reading stdin!):
+   ```bash
+   curl "PASTE_FULL_CALLBACK_URL_HERE"
+   ```
+5. Remove `/tmp/auth_url.log` once verified (`rm -f /tmp/auth_url.log`).
 
 > **The success page in your browser can lie.** There is a bug in the callback
 > handler: it sends "Spotify authorization complete. You can close this tab."
@@ -329,9 +385,12 @@ Onboard audio uses the same PWM hardware the matrix needs, so it must go.
 Bluetooth just frees resources.
 
 ```bash
-sudo systemctl disable bluetooth.service
-sudo systemctl stop bluetooth.service
+sudo systemctl disable --now bluetooth.service || true
+sudo systemctl disable --now hciuart.service || true
 ```
+
+*(On Debian 13 "trixie", `hciuart.service` does not exist — that warning is
+harmless.)*
 
 Find the boot partition — **trixie/Bookworm use `/boot/firmware`, not `/boot`**.
 Writing to the wrong one silently does nothing:
@@ -341,11 +400,13 @@ if [ -f /boot/firmware/cmdline.txt ]; then BOOT=/boot/firmware; else BOOT=/boot;
 echo $BOOT
 ```
 
-Back both files up before editing anything (this is your recovery path):
+Back both files up before editing anything (this is your recovery path — the
+current Python script in `RUN_ON_PI_LOCAL.md` saves `.matrix-local.bak` files
+and uses `fsync` + `os.sync()`):
 
 ```bash
-sudo cp -a $BOOT/cmdline.txt $BOOT/cmdline.txt.matrixbak
-sudo cp -a $BOOT/config.txt  $BOOT/config.txt.matrixbak
+sudo cp -a $BOOT/cmdline.txt $BOOT/cmdline.txt.matrix-local.bak
+sudo cp -a $BOOT/config.txt  $BOOT/config.txt.matrix-local.bak
 sync
 ```
 
@@ -362,6 +423,17 @@ fi
 sudo cp /tmp/config.new "$CF"; sync; rm -f /tmp/config.new
 grep -n "dtparam=audio" "$CF"
 ```
+
+> **Verified on Debian 13 "trixie" (2026-12-22): `snd_bcm2835` can STILL load
+> after reboot even with `dtparam=audio=off` in `config.txt`.** Always check
+> `lsmod | grep '^snd_bcm2835'` after reboot. If it appears, blacklist it and
+> rebuild initramfs (takes effect on the next reboot):
+>
+> ```bash
+> printf 'blacklist snd_bcm2835\n' | sudo tee /etc/modprobe.d/spotifymatrix-audio.conf
+> sudo update-initramfs -u
+> sync; sudo reboot
+> ```
 
 ### Step 12 — Isolate CPU core 3
 
@@ -543,6 +615,53 @@ ps -p <pid> -o pid,etime,pcpu,stat,cmd
 Deleting `/var/lib/dpkg/lock-frontend` while a real apt process holds it is how
 you actually corrupt the package database.
 
+### `snd_bcm2835` stayed loaded on Trixie even with `dtparam=audio=off`
+
+Hit on **2026-12-22** on kernel `6.18.65+rpt-rpi-v8`: after setting
+`dtparam=audio=off` and `dtoverlay=disable-bt` under `[all]` in
+`/boot/firmware/config.txt` and rebooting, `lsmod | grep '^snd_bcm2835'` still
+returned `snd_bcm2835 24576 0`. Adding
+`/etc/modprobe.d/spotifymatrix-audio.conf` (`blacklist snd_bcm2835`), running
+`sudo update-initramfs -u`, and rebooting removed it completely.
+
+### Running multiple `sudo` commands inside `nohup`
+
+On a Zero 2 W, `apt full-upgrade` can take longer than `sudo`'s 15-minute
+credential cache. Wrapping `nohup bash -c 'sudo apt update && sudo apt full-upgrade ...'`
+causes later `sudo` calls to fail silently in the background. Wrap the whole
+chain inside **one** `sudo bash -c '...'` call instead (see Step 5).
+
+### Pasting the Spotify `curl` callback into the `--auth-only` tab
+
+When authorizing without an SSH tunnel via Raspberry Pi Connect, pasting
+`curl "http://127.0.0.1:8888/callback?..."` into **Tab 1** (where
+`--auth-only` is running) sends it to Python's stdin instead of bash, so no
+token is written. Always run `curl` in a **second free shell tab (Tab 2)**.
+
+### Stale `CPUAffinity=3` advice in older docs
+
+Historical notes (`IMPROVEMENTS.md` P6, older `BOOT_RECOVERY.md` and
+`updates.md`) recommended adding `CPUAffinity=3` to `spotifymatrix.service`.
+Do **not** do this — see [Chapter 7](#chapter-7-flicker--performance-tuning).
+Keep `isolcpus=3` in `cmdline.txt` and leave `CPUAffinity=` unset.
+
+### Windows Chrome DevTools MCP browser automation notes
+
+If using an AI agent with the **Chrome DevTools** MCP plugin on Windows to
+operate Raspberry Pi Connect:
+
+- **Node.js (`node` / `npx`) must be installed** (e.g. `winget install OpenJS.NodeJS.LTS`),
+  and the IDE/app must be restarted so `PATH` picks it up before the
+  `chrome-devtools` MCP server can start.
+- Enable remote debugging in Chrome at `chrome://inspect/#remote-debugging`
+  (confirm `DevToolsActivePort` exists in `%LOCALAPPDATA%\Google\Chrome\User Data`).
+- Raspberry Pi Connect's terminal renders with xterm.js `<canvas>`, so DOM/a11y
+  snapshots only show `textbox "Terminal input"`; read terminal output via
+  screenshots, and chunk + SHA-256 verify any multi-line script sent via base64.
+- Never pass passwords, `.env` secrets, or OAuth callback codes to a browser
+  agent — type `sudo -v`, `.env`, and `curl "<callback_url>"` directly in the
+  Remote Shell tab.
+
 ---
 
 ## Chapter 3: Features & Overview
@@ -624,8 +743,38 @@ it to the panel.
 
 **💬 Custom Message** — replaces the title/artist crawl in CD mode until cleared.
 
-**🎨 Accent Colour** — 7 presets, a full hex picker, or Auto (from album art).
-Updates the matrix and the web UI instantly.
+**🎨 Accent Colour** — Automatically defaults to **Contrast** (derives a
+high-contrast complementary color from the active album art, episode cover, or
+Custom Slate photo/GIF on every change), plus 7 presets, a full hex picker, or
+**Album Art** (match). **Reset All** also restores **Contrast**.
+
+**🌙 Quick Brightness & Night Dimming** — Four one-tap brightness presets
+(`15% Night`, `35% Low`, `65% Med`, `90% High`) plus an optional **Auto Night
+Dimming** schedule (e.g. `22:00`–`07:00` at `20%`) that fades smoothly and
+applies at boot before the matrix lights up.
+
+**🔒 Optional Web PIN** — Set `WEB_PIN=<pin>` in `.env` (or pass `--web-pin`)
+to gate the web control panel behind a PIN unlock screen and cookie session.
+
+**🌐 Accessing the Web Control Panel on Public / Campus Wi-Fi (Tailscale Serve)**
+
+Shared Wi-Fi networks often isolate devices, blocking `http://matrixspot.local:5000`.
+**Raspberry Pi Connect** gives you a browser terminal, not HTTP port forwarding.
+The cleanest permanent workaround for the web panel is **Tailscale Serve**:
+
+1. Install and sign in on the Pi:
+   ```bash
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up
+   ```
+2. Install Tailscale on your phone/laptop using the same account.
+3. Proxy port `5000` over private HTTPS (only visible on your Tailscale network):
+   ```bash
+   sudo tailscale serve --bg http://127.0.0.1:5000
+   tailscale serve status
+   ```
+4. Bookmark the printed `https://matrixspot.<tailnet>.ts.net` URL on your phone
+   and laptop — it works from any Wi-Fi or cellular connection.
 
 **⚙️ General Settings** — brightness (1–100), spin speed (RPM), text scroll
 speed. API polling is automatic and adaptive: 10 s for the first 30 s of a

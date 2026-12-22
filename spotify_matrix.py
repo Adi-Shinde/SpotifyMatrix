@@ -208,11 +208,16 @@ class SharedPlaybackState:
     lyrics_track_key: str | None = None
     is_instrumental: bool = False  # True when LRCLIB says track is instrumental
     lyrics_lead_ms: int = 180  # ms to shift lyrics ahead for read-along
-    # Accent color
-    accent_color: tuple[int, int, int] = (30, 215, 96)  # default SPOTIFY_GREEN
-    accent_name: str = "spotify"
-    # Contrast color derived from artwork (used for CD borders, hairline progress bar, or globally when chosen)
+    # Accent color (default: automatically contrast against active media)
+    accent_color: tuple[int, int, int] = (0, 220, 220)
+    accent_name: str = "contrast"
+    # Contrast color derived from artwork or custom slate media
     contrast_accent_color: tuple[int, int, int] = (0, 220, 220)
+    # Optional scheduled night dimming (local time)
+    night_dim_enabled: bool = False
+    night_dim_start: str = "22:00"
+    night_dim_end: str = "07:00"
+    night_dim_brightness: int = 20
     # Custom Slate mode
     custom_slate_frames: list[Image.Image] = field(default_factory=list)
     custom_slate_frame_delay: float = 0.1
@@ -275,6 +280,10 @@ PERSISTED_FIELDS: tuple[str, ...] = (
     "spin_speed",
     "text_scroll_speed",
     "brightness",
+    "night_dim_enabled",
+    "night_dim_start",
+    "night_dim_end",
+    "night_dim_brightness",
     "lyrics_lead_ms",
     "accent_name",
     "accent_color",
@@ -302,6 +311,7 @@ PERSISTING_ENDPOINTS: frozenset[str] = frozenset({
     "/api/mode",
     "/api/idle-mode",
     "/api/brightness",
+    "/api/night-dim",
     "/api/spin-speed",
     "/api/text-speed",
     "/api/lyrics-style",
@@ -323,6 +333,58 @@ PERSISTING_ENDPOINTS: frozenset[str] = frozenset({
 })
 
 _settings_write_lock = threading.Lock()
+
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _parse_hhmm(value: Any) -> int | None:
+    """Parse 'HH:MM' (24h) into minutes since midnight (0..1439), or None."""
+    if not isinstance(value, str):
+        return None
+    match = _HHMM_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def is_in_time_window(now_minutes: int, start_hhmm: str, end_hhmm: str) -> bool:
+    """Return True if now_minutes lies inside [start_hhmm, end_hhmm)."""
+    start = _parse_hhmm(start_hhmm)
+    end = _parse_hhmm(end_hhmm)
+    if start is None or end is None or start == end:
+        return False
+    if start < end:
+        return start <= now_minutes < end
+    # Overnight window (e.g. 22:00 -> 07:00)
+    return now_minutes >= start or now_minutes < end
+
+
+def effective_target_brightness(
+    state: SharedPlaybackState, now: datetime.datetime | None = None
+) -> int:
+    """Return the brightness target, honoring scheduled night dimming."""
+    if not state.night_dim_enabled:
+        return int(state.brightness)
+    current = now if now is not None else datetime.datetime.now()
+    now_minutes = current.hour * 60 + current.minute
+    if is_in_time_window(now_minutes, state.night_dim_start, state.night_dim_end):
+        return int(state.night_dim_brightness)
+    return int(state.brightness)
+
+
+def _apply_media_accent(
+    state: SharedPlaybackState,
+    image: Image.Image | None,
+    art_key: str | None = None,
+) -> None:
+    """Refresh contrast/auto accent colors from the currently active image."""
+    if image is None:
+        return
+    state.contrast_accent_color = extract_contrast_accent_color(image, art_key)
+    if state.accent_name == "contrast":
+        state.accent_color = state.contrast_accent_color
+    elif state.accent_name == "auto":
+        state.accent_color = extract_accent_color(image, art_key)
 
 
 def prepare_slate_media(value: Any) -> tuple[str, list[Image.Image], float]:
@@ -515,6 +577,7 @@ def apply_saved_settings(path: Path, state: SharedPlaybackState) -> bool:
         ("spin_speed", 1.0, 120.0, float),
         ("text_scroll_speed", 1.0, 100.0, float),
         ("brightness", 1, 100, int),
+        ("night_dim_brightness", 1, 100, int),
         ("lyrics_lead_ms", 0, 500, int),
         ("cd_duration", 2.0, 120.0, float),
         ("line_width", 1, 5, int),
@@ -524,6 +587,14 @@ def apply_saved_settings(path: Path, state: SharedPlaybackState) -> bool:
             if value is not None:
                 setattr(state, name, value)
                 applied = True
+
+    if isinstance(data.get("night_dim_enabled"), bool):
+        state.night_dim_enabled = data["night_dim_enabled"]
+        applied = True
+    for name in ("night_dim_start", "night_dim_end"):
+        if name in data and _parse_hhmm(data[name]) is not None:
+            setattr(state, name, data[name].strip())
+            applied = True
 
     raw_contrast = data.get("contrast_accent_color")
     if isinstance(raw_contrast, (list, tuple)) and len(raw_contrast) == 3:
@@ -549,6 +620,9 @@ def apply_saved_settings(path: Path, state: SharedPlaybackState) -> bool:
         state.accent_name = "contrast"
         state.accent_color = state.contrast_accent_color
         applied = True
+
+    if state.display_mode == "custom" and state.custom_slate_frames:
+        _apply_media_accent(state, state.custom_slate_frames[0], None)
 
     return applied
 
@@ -773,15 +847,17 @@ class SpotifyClient:
             os.fsync(token_file.fileno())
         os.replace(tmp_path, self.token_cache)
 
-        # NOTE: these permissions are deliberately loose because --auth-only runs
-        # as the login user while the systemd service runs as root, and both need
-        # to read and rewrite this file. os.replace takes the temp file's mode, so
-        # the chmod has to happen after the rename, not before.
-        # Tighten to 0600 only together with running the service as a non-root
-        # user (see IMPROVEMENTS.md B16, Phase 5) — doing it alone breaks re-auth.
+        # Keep credentials private (0700/0600). When running as root (systemd),
+        # preserve ownership of the project directory so the login user can
+        # still run --auth-only without loosening permissions to world-writable.
         try:
-            os.chmod(self.token_cache, 0o666)
-            os.chmod(self.token_cache.parent, 0o777)
+            if os.name == "posix":
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    owner_stat = self.token_cache.parent.parent.stat()
+                    os.chown(self.token_cache.parent, owner_stat.st_uid, owner_stat.st_gid)
+                    os.chown(self.token_cache, owner_stat.st_uid, owner_stat.st_gid)
+                os.chmod(self.token_cache.parent, 0o700)
+                os.chmod(self.token_cache, 0o600)
         except OSError:
             pass
 
@@ -896,7 +972,14 @@ class LocalCallbackServer:
                     self.wfile.write(b"Spotify authorization failed.")
                     return
 
-                parent.code = params.get("code", [None])[0]
+                code = params.get("code", [None])[0]
+                if not code:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b"Missing authorization code.")
+                    return
+
+                parent.code = code
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"Spotify authorization complete. You can close this tab.")
@@ -1047,6 +1130,13 @@ def demo_album_art(size: int) -> Image.Image:
 # anti-aliased TTF, which on a 64x64 panel smears each glyph across half-lit
 # LEDs. That blur is most of why small sizes read as mush.
 _PIXEL_FONT_PATH: str | None = None
+_CRISP_THRESHOLD: int = CRISP_THRESHOLD
+
+
+def set_text_threshold(value: int) -> None:
+    """Update the global glyph anti-aliasing cutoff (0..255)."""
+    global _CRISP_THRESHOLD
+    _CRISP_THRESHOLD = max(0, min(255, int(value)))
 
 
 def set_pixel_font(path: str | None) -> None:
@@ -1089,7 +1179,7 @@ def draw_text_batch(
     font: Any,
     color: tuple[int, int, int],
     crisp: bool = True,
-    threshold: int = CRISP_THRESHOLD,
+    threshold: int | None = None,
 ) -> None:
     """Draw several same-coloured strings, optionally with anti-aliasing removed.
 
@@ -1115,11 +1205,12 @@ def draw_text_batch(
             draw.text(xy, text, fill=color, font=font)
         return
 
+    cutoff = _CRISP_THRESHOLD if threshold is None else threshold
     mask = Image.new("L", frame.size, 0)
     mask_draw = ImageDraw.Draw(mask)
     for xy, text in items:
         mask_draw.text(xy, text, fill=255, font=font)
-    frame.paste(color, (0, 0), mask.point(lambda p: 255 if p >= threshold else 0))
+    frame.paste(color, (0, 0), mask.point(lambda p: 255 if p >= cutoff else 0))
 
 
 @functools.lru_cache(maxsize=16)
@@ -1565,8 +1656,23 @@ def render_full_art(
     if art is None:
         return render_idle(size)
 
-    # Cleanly fit the artwork into (size, size) preserving aspect ratio
-    frame = _get_contained_art(art, art_key, size).copy()
+    if pan:
+        # Gentle Ken Burns zoom + sinusoidal drift across the cover art.
+        src = art.convert("RGB")
+        w, h = src.size
+        base = max(1, min(w, h))
+        zoom = 1.12
+        crop_side = max(1.0, base / zoom)
+        max_x = max(0.0, w - crop_side)
+        max_y = max(0.0, h - crop_side)
+        x0 = max_x * (0.5 + 0.5 * math.sin(pan_phase * 0.25))
+        y0 = max_y * (0.5 + 0.5 * math.cos(pan_phase * 0.19))
+        frame = src.crop((x0, y0, x0 + crop_side, y0 + crop_side)).resize(
+            (size, size), Image.Resampling.BILINEAR
+        )
+    else:
+        # Cleanly fit the artwork into (size, size) preserving aspect ratio
+        frame = _get_contained_art(art, art_key, size).copy()
 
     if progress is not None and 0.0 <= progress <= 1.0 and line_width > 0:
         draw = ImageDraw.Draw(frame)
@@ -2587,14 +2693,13 @@ def fetch_lyrics(
     lines, words, instrumental = result
     if cache_path and (lines or instrumental):
         try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(
-                json.dumps({
+            _atomic_write_json(
+                cache_path,
+                {
                     "lines": lines or [],
                     "words": words,
                     "instrumental": instrumental,
-                }),
-                encoding="utf-8",
+                },
             )
         except OSError:
             pass  # cache is an optimization, never fatal
@@ -3184,7 +3289,7 @@ def render_lyrics(
                 else:
                     x = _legacy_h_scroll_x(text_w, size, True, time_on_screen_ms)
 
-                draw.text((x, y_draw), text, fill=color, font=font)
+                draw_text_batch(frame, [((x, y_draw), text)], font, color, crisp=crisp)
         else:
             # Pop mode — 3 lines, spaced from the font size. The old fixed
             # [10, 28, 46] collided once the size slider went past ~11.
@@ -3224,7 +3329,7 @@ def render_lyrics(
                 else:
                     x = _legacy_h_scroll_x(text_w, size, True, time_on_screen_ms)
 
-                draw.text((x, y_draw), text, fill=color, font=font)
+                draw_text_batch(frame, [((x, y_draw), text)], font, color, crisp=crisp)
 
     # Progress bar at bottom (1px height)
     if duration_ms > 0:
@@ -3472,6 +3577,21 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
   .color-option.active .color-label { color: var(--text); font-weight: 600; }
 
   .btn-row { display: flex; gap: 12px; }
+  .preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 8px 0 16px; }
+  .preset-btn {
+    background: rgba(255,255,255,0.06); border: 1px solid var(--card-border);
+    color: var(--text); padding: 8px 4px; border-radius: 10px; font-size: 12px;
+    font-weight: 500; cursor: pointer; transition: all 0.2s;
+  }
+  .preset-btn.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+  .preset-btn:active { transform: scale(0.96); }
+  .night-dim-box { border-top: 1px solid var(--card-border); padding-top: 14px; margin-top: 8px; }
+  .night-times { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0 12px; }
+  .night-times label { font-size: 11px; color: #a1a1aa; display: flex; flex-direction: column; gap: 4px; }
+  .night-times input[type=time] {
+    background: rgba(0,0,0,0.45); border: 1px solid var(--card-border); color: var(--text);
+    padding: 8px; border-radius: 8px; font-family: inherit; font-size: 13px; color-scheme: dark;
+  }
   .btn {
     flex: 1; padding: 12px; border-radius: 12px; border: none; font-weight: 600; font-size: 14px; cursor: pointer;
   }
@@ -3596,6 +3716,39 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
       <input type="range" id="brightness" min="1" max="100" value="65"
              oninput="document.getElementById('brightnessVal').textContent=this.value"
              onchange="setSetting('brightness', this.value)">
+      <div class="preset-row">
+        <button class="preset-btn" data-bright="15" onclick="setBrightnessPreset(15)">15% Night</button>
+        <button class="preset-btn" data-bright="35" onclick="setBrightnessPreset(35)">35% Low</button>
+        <button class="preset-btn" data-bright="65" onclick="setBrightnessPreset(65)">65% Med</button>
+        <button class="preset-btn" data-bright="90" onclick="setBrightnessPreset(90)">90% High</button>
+      </div>
+    </div>
+
+    <div class="night-dim-box">
+      <div class="slider-label" style="align-items:center;">
+        <label class="toggle" style="margin:0;">
+          <input type="checkbox" id="nightDimEnabled" onchange="saveNightDim()">
+          <span>&#127769; Auto Night Dimming</span>
+        </label>
+        <span class="now-label" id="nightDimBadge"></span>
+      </div>
+      <div class="night-times">
+        <label>Start
+          <input type="time" id="nightDimStart" value="22:00" onchange="saveNightDim()">
+        </label>
+        <label>End
+          <input type="time" id="nightDimEnd" value="07:00" onchange="saveNightDim()">
+        </label>
+      </div>
+      <div class="slider-group">
+        <div class="slider-label">
+          <span class="name">Night Brightness</span>
+          <span class="value" id="nightDimBrightVal">20</span>
+        </div>
+        <input type="range" id="nightDimBrightness" min="1" max="100" value="20"
+               oninput="document.getElementById('nightDimBrightVal').textContent=this.value"
+               onchange="saveNightDim()">
+      </div>
     </div>
   </div>
 
@@ -3726,7 +3879,7 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <div class="footer">SpotifyMatrix &middot; matrixspot.local</div>
+  <div class="footer" id="footerHost">SpotifyMatrix</div>
 </div>
 
 <script>
@@ -4112,6 +4265,17 @@ function updateUI(s) {
     }
   }
   setSld('brightness', 'brightnessVal', s.brightness);
+  document.querySelectorAll('.preset-btn').forEach(btn => {
+    btn.classList.toggle('active', Number(btn.dataset.bright) === Number(s.brightness));
+  });
+  setChk('nightDimEnabled', s.night_dim_enabled);
+  const ndStart = document.getElementById('nightDimStart');
+  if (ndStart && document.activeElement !== ndStart && s.night_dim_start) ndStart.value = s.night_dim_start;
+  const ndEnd = document.getElementById('nightDimEnd');
+  if (ndEnd && document.activeElement !== ndEnd && s.night_dim_end) ndEnd.value = s.night_dim_end;
+  setSld('nightDimBrightness', 'nightDimBrightVal', s.night_dim_brightness ?? 20);
+  const ndBadge = document.getElementById('nightDimBadge');
+  if (ndBadge) ndBadge.textContent = s.night_dim_active ? `active (${s.effective_brightness}%)` : '';
   setSld('spinSpeed', 'spinVal', s.spin_speed);
   setSld('textSpeed', 'textVal', s.text_scroll_speed);
   setSld('scrollFont', 'scrollFontVal', s.scroll_font_size);
@@ -4199,7 +4363,7 @@ let previewTimer = null;
 function refreshPreview() {
   const img = document.getElementById('matrixPreview');
   const on = document.getElementById('previewOn');
-  if (!img || !on || !on.checked || document.hidden) return;
+  if (!img || !on || !on.checked || document.hidden || currentState.sleeping) return;
   img.src = '/api/frame.png?t=' + Date.now();
 }
 
@@ -4267,6 +4431,31 @@ async function setSetting(key, value) {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({value: value})
+    });
+    setTimeout(fetchState, 100);
+  } catch(e) {}
+}
+
+async function setBrightnessPreset(val) {
+  const el = document.getElementById('brightness');
+  const lbl = document.getElementById('brightnessVal');
+  if (el) el.value = val;
+  if (lbl) lbl.textContent = val;
+  await setSetting('brightness', val);
+}
+
+async function saveNightDim() {
+  const payload = {
+    enabled: document.getElementById('nightDimEnabled').checked,
+    start: document.getElementById('nightDimStart').value,
+    end: document.getElementById('nightDimEnd').value,
+    brightness: Number(document.getElementById('nightDimBrightness').value)
+  };
+  try {
+    await apiFetch('/api/night-dim', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
     });
     setTimeout(fetchState, 100);
   } catch(e) {}
@@ -4480,6 +4669,8 @@ function updateLiveLyricsScroll() {
 }
 
 // Fetch loop
+const footerEl = document.getElementById('footerHost');
+if (footerEl) footerEl.textContent = 'SpotifyMatrix · ' + window.location.host;
 window.lastStateFetchTime = Date.now();
 loadSlateDraft();
 fetchState();
@@ -4628,6 +4819,65 @@ setInterval(fetchLogs, 2000);
 
 
 # ═══════════════════════════════════════════════════════════════════
+#  WEB CONTROL PANEL — OPTIONAL PIN GATE
+# ═══════════════════════════════════════════════════════════════════
+
+PIN_PAGE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SpotifyMatrix Unlock</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a0a; color: #e4e4e7; min-height: 100vh;
+    display: flex; align-items: center; justify-content: center; padding: 20px;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  .card {
+    width: 100%; max-width: 340px; background: #141414; border: 1px solid #27272a;
+    border-radius: 16px; padding: 24px; text-align: center;
+  }
+  h1 { font-size: 20px; margin-bottom: 6px; }
+  p { font-size: 13px; color: #a1a1aa; margin-bottom: 16px; }
+  input {
+    width: 100%; padding: 12px; border-radius: 10px; border: 1px solid #3f3f46;
+    background: #09090b; color: #fff; font-size: 16px; text-align: center; margin-bottom: 12px;
+  }
+  button {
+    width: 100%; padding: 12px; border-radius: 10px; border: none;
+    background: #00dcdc; color: #041414; font-weight: 700; font-size: 14px; cursor: pointer;
+  }
+  .err { color: #f87171; font-size: 12px; margin-top: 10px; min-height: 16px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>SpotifyMatrix</h1>
+  <p>Enter PIN to unlock the control panel</p>
+  <form onsubmit="unlock(event)">
+    <input id="pin" type="password" inputmode="numeric" autocomplete="current-password" placeholder="PIN" autofocus required>
+    <button type="submit">Unlock</button>
+  </form>
+  <div class="err" id="err"></div>
+</div>
+<script>
+async function unlock(e) {
+  e.preventDefault();
+  const res = await fetch('/api/login', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pin: document.getElementById('pin').value})
+  });
+  if (res.ok) { location.reload(); }
+  else { document.getElementById('err').textContent = 'Incorrect PIN'; }
+}
+</script>
+</body>
+</html>"""
+
+
+# ═══════════════════════════════════════════════════════════════════
 #  WEB CONTROL PANEL — SERVER
 # ═══════════════════════════════════════════════════════════════════
 
@@ -4647,10 +4897,32 @@ def start_control_server(
     outer_display = display
     outer_args = args
     outer_spotify = spotify
+    web_pin = str(getattr(args, "web_pin", "") or "")
+    session_token = secrets.token_hex(16) if web_pin else ""
 
     class ControlPanelHandler(BaseHTTPRequestHandler):
+        def _is_authenticated(self) -> bool:
+            if not web_pin:
+                return True
+            hdr_pin = self.headers.get("X-Matrix-Pin", "")
+            if hdr_pin and secrets.compare_digest(hdr_pin, web_pin):
+                return True
+            cookie_hdr = self.headers.get("Cookie", "")
+            for part in cookie_hdr.split(";"):
+                k, sep, v = part.strip().partition("=")
+                if sep and k == "matrix_pin" and secrets.compare_digest(v, session_token):
+                    return True
+            return False
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+
+            if not self._is_authenticated():
+                if parsed.path in ("/", "", "/logs"):
+                    self._send_html(PIN_PAGE_HTML)
+                else:
+                    self._send_json({"error": "PIN required"}, 401)
+                return
 
             if parsed.path == "/" or parsed.path == "":
                 self._send_html(CONTROL_PANEL_HTML)
@@ -4687,6 +4959,10 @@ def start_control_server(
                     with outer_lock:
                         outer_state.display_mode = mode
                         outer_state.sleeping = False
+                        if mode == "custom" and outer_state.custom_slate_frames:
+                            _apply_media_accent(outer_state, outer_state.custom_slate_frames[0], None)
+                        elif mode != "custom" and outer_state.image is not None:
+                            _apply_media_accent(outer_state, outer_state.image, outer_state.art_key)
                     log(f"Mode changed to '{mode}' via URL")
                     self._send_json({"ok": True, "mode": mode})
                 else:
@@ -4707,6 +4983,31 @@ def start_control_server(
                 self._send_json({"error": "Request body too large"}, 413)
                 return
 
+            if parsed.path == "/api/login":
+                if not web_pin:
+                    self._send_json({"ok": True})
+                    return
+                candidate = str(body.get("pin", ""))
+                if secrets.compare_digest(candidate, web_pin):
+                    payload = json.dumps({"ok": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header(
+                        "Set-Cookie",
+                        f"matrix_pin={session_token}; Path=/; HttpOnly; SameSite=Lax",
+                    )
+                    self.end_headers()
+                    self.wfile.write(payload)
+                else:
+                    self._send_json({"error": "Invalid PIN"}, 401)
+                return
+
+            if not self._is_authenticated():
+                self._send_json({"error": "PIN required"}, 401)
+                return
+
             if parsed.path == "/api/mode":
                 mode = body.get("mode", "")
                 if mode in DISPLAY_MODES:
@@ -4715,6 +5016,10 @@ def start_control_server(
                         # Picking a mode is an explicit "show me something",
                         # so it also wakes a sleeping panel.
                         outer_state.sleeping = False
+                        if mode == "custom" and outer_state.custom_slate_frames:
+                            _apply_media_accent(outer_state, outer_state.custom_slate_frames[0], None)
+                        elif mode != "custom" and outer_state.image is not None:
+                            _apply_media_accent(outer_state, outer_state.image, outer_state.art_key)
                     log(f"Mode changed to '{mode}' via web panel")
                     self._send_json({"ok": True, "mode": mode})
                 else:
@@ -4733,6 +5038,42 @@ def start_control_server(
                 # it here too would defeat the ramp.
                 log(f"Brightness set to {val}")
                 self._send_json({"ok": True, "brightness": val})
+
+            elif parsed.path == "/api/night-dim":
+                updates: dict[str, Any] = {}
+                if "enabled" in body:
+                    if not isinstance(body["enabled"], bool):
+                        self._send_json({"error": "enabled must be true or false"}, 400)
+                        return
+                    updates["night_dim_enabled"] = body["enabled"]
+                for body_key, field_name in (("start", "night_dim_start"), ("end", "night_dim_end")):
+                    if body_key in body:
+                        raw = body[body_key]
+                        if _parse_hhmm(raw) is None:
+                            self._send_json({"error": f"{body_key} must be HH:MM (24-hour)"}, 400)
+                            return
+                        updates[field_name] = raw.strip()
+                if "brightness" in body:
+                    val = self._num(body, 20, 1, 100, int, "brightness")
+                    if val is None:
+                        self._send_json({"error": "brightness must be a number 1-100"}, 400)
+                        return
+                    updates["night_dim_brightness"] = val
+                with outer_lock:
+                    for k, v in updates.items():
+                        setattr(outer_state, k, v)
+                    resp = {
+                        "ok": True,
+                        "enabled": outer_state.night_dim_enabled,
+                        "start": outer_state.night_dim_start,
+                        "end": outer_state.night_dim_end,
+                        "brightness": outer_state.night_dim_brightness,
+                    }
+                log(
+                    f"Night dim: enabled={resp['enabled']} "
+                    f"{resp['start']}-{resp['end']} brightness={resp['brightness']}"
+                )
+                self._send_json(resp)
 
             elif parsed.path == "/api/spin-speed":
                 val = self._num(body, outer_state._default_spin_speed, 1.0, 120.0, float)
@@ -4860,11 +5201,20 @@ def start_control_server(
                     outer_state.scroll_font_size = outer_state._default_scroll_font_size
                     outer_state.pop_font_size = outer_state._default_pop_font_size
                     outer_state.brightness = outer_state._default_brightness
+                    outer_state.night_dim_enabled = False
+                    outer_state.night_dim_start = "22:00"
+                    outer_state.night_dim_end = "07:00"
+                    outer_state.night_dim_brightness = 20
                     outer_state.spin_speed = outer_state._default_spin_speed
                     outer_state.text_scroll_speed = outer_state._default_text_scroll_speed
-                    outer_state.accent_name = "spotify"
-                    outer_state.accent_color = COLOR_THEMES["spotify"]
-                    outer_state.contrast_accent_color = (0, 220, 220)
+                    outer_state.accent_name = "contrast"
+                    if outer_state.image is not None:
+                        outer_state.contrast_accent_color = extract_contrast_accent_color(
+                            outer_state.image, outer_state.art_key
+                        )
+                    else:
+                        outer_state.contrast_accent_color = (0, 220, 220)
+                    outer_state.accent_color = outer_state.contrast_accent_color
                     outer_state.line_width = outer_state._default_line_width
                     outer_state.lyrics_lead_ms = 180
                     outer_state.idle_mode = "clock"
@@ -4900,27 +5250,35 @@ def start_control_server(
                     log(f"Accent color set to custom ({r},{g},{b})")
                     self._send_json({"ok": True, "accent_name": "custom"})
                 elif val == "auto":
-                    # Follow the album art. Resolve immediately from whatever is
-                    # playing so the change is visible now rather than at the
-                    # next track.
+                    # Follow the active media (Custom Slate or album art).
                     with outer_lock:
                         outer_state.accent_name = "auto"
-                        if outer_state.image is not None:
-                            outer_state.accent_color = extract_accent_color(
-                                outer_state.image, outer_state.art_key
-                            )
-                    log("Accent color following album art")
+                        active_img = (
+                            outer_state.custom_slate_frames[0]
+                            if outer_state.display_mode == "custom" and outer_state.custom_slate_frames
+                            else outer_state.image
+                        )
+                        active_key = None if outer_state.display_mode == "custom" else outer_state.art_key
+                        if active_img is not None:
+                            outer_state.accent_color = extract_accent_color(active_img, active_key)
+                    log("Accent color following active media")
                     self._send_json({"ok": True, "accent_name": "auto"})
                 elif val == "contrast":
-                    # Contrast against album art.
+                    # Contrast against the active media (Custom Slate or album art).
                     with outer_lock:
                         outer_state.accent_name = "contrast"
-                        if outer_state.image is not None:
+                        active_img = (
+                            outer_state.custom_slate_frames[0]
+                            if outer_state.display_mode == "custom" and outer_state.custom_slate_frames
+                            else outer_state.image
+                        )
+                        active_key = None if outer_state.display_mode == "custom" else outer_state.art_key
+                        if active_img is not None:
                             outer_state.contrast_accent_color = extract_contrast_accent_color(
-                                outer_state.image, outer_state.art_key
+                                active_img, active_key
                             )
                         outer_state.accent_color = outer_state.contrast_accent_color
-                    log("Accent color set to contrast against album art")
+                    log("Accent color set to contrast against active media")
                     self._send_json({"ok": True, "accent_name": "contrast"})
                 elif val in COLOR_THEMES:
                     with outer_lock:
@@ -4968,6 +5326,8 @@ def start_control_server(
                         outer_state.custom_slate_frame_delay = delay
                         outer_state.display_mode = "custom"
                         outer_state.sleeping = False
+                        if frames:
+                            _apply_media_accent(outer_state, frames[0], None)
                     self._send_json({"ok": True})
                 except (ValueError, OSError, OverflowError, Image.DecompressionBombError) as exc:
                     self._send_json({"error": str(exc)}, 400)
@@ -5104,6 +5464,19 @@ def start_control_server(
                     "display_mode": outer_state.display_mode,
                     "effective_mode": outer_state.effective_mode,
                     "brightness": outer_state.brightness,
+                    "night_dim_enabled": outer_state.night_dim_enabled,
+                    "night_dim_start": outer_state.night_dim_start,
+                    "night_dim_end": outer_state.night_dim_end,
+                    "night_dim_brightness": outer_state.night_dim_brightness,
+                    "night_dim_active": (
+                        outer_state.night_dim_enabled
+                        and is_in_time_window(
+                            datetime.datetime.now().hour * 60 + datetime.datetime.now().minute,
+                            outer_state.night_dim_start,
+                            outer_state.night_dim_end,
+                        )
+                    ),
+                    "effective_brightness": effective_target_brightness(outer_state),
                     "spin_speed": outer_state.spin_speed,
                     "text_scroll_speed": outer_state.text_scroll_speed,
                     "title": outer_state.title,
@@ -5303,16 +5676,8 @@ def poll_spotify(
                     state.fetch_time = fetch_time
                     if image is not None:
                         state.image = image
-                    if state.image is not None:
-                        state.contrast_accent_color = extract_contrast_accent_color(
-                            state.image, state.art_key
-                        )
-                        if state.accent_name == "auto":
-                            state.accent_color = extract_accent_color(
-                                state.image, state.art_key
-                            )
-                        elif state.accent_name == "contrast":
-                            state.accent_color = state.contrast_accent_color
+                    if state.image is not None and state.display_mode != "custom":
+                        _apply_media_accent(state, state.image, state.art_key)
 
                 if is_new_track and art.key:
                     last_track_key = art.key
@@ -5493,6 +5858,7 @@ def run(args: argparse.Namespace) -> None:
         log("Could not elevate process priority (not root, or Windows?)", "warn")
 
     set_pixel_font(args.lyrics_font)
+    set_text_threshold(args.text_threshold)
 
     if args.preview_frames:
         render_preview_frames(args.preview_frames)
@@ -5527,18 +5893,23 @@ def run(args: argparse.Namespace) -> None:
         print(f"Spotify token cached at {args.token_cache}")
         return
 
+    playback_state = create_playback_state(args)
+    initial_brightness = effective_target_brightness(playback_state)
+    display_args = argparse.Namespace(**vars(args))
+    display_args.brightness = initial_brightness
+
     display: MatrixDisplay | MockDisplay
     if args.mock_output:
         log("Matrix: Initializing Mock Display...")
         display = MockDisplay(args.mock_output, gamma=args.gamma)
     else:
         log("Matrix: Initializing hardware RGB Matrix...")
-        display = MatrixDisplay(args)
+        display = MatrixDisplay(display_args)
 
     log("=" * 48)
     log("  Spotify Matrix — Ready")
     log("=" * 48)
-    log(f"  Display:    {args.cols}x{args.rows}  brightness={args.brightness}")
+    log(f"  Display:    {args.cols}x{args.rows}  brightness={initial_brightness}  accent={playback_state.accent_name}")
     log(f"  Hardware:   {args.hardware_mapping}  gpio-slowdown={args.gpio_slowdown}")
     log(f"  Animation:  {args.fps} FPS  {args.rpm} RPM  transition={args.transition}")
     log(f"  Polling:    5s active / 30s idle (dynamic)")
@@ -5562,8 +5933,6 @@ def run(args: argparse.Namespace) -> None:
         finally:
             display.clear()
         return
-
-    playback_state = create_playback_state(args)
 
     playback_lock = threading.Lock()
     stop_event = threading.Event()
@@ -5627,8 +5996,8 @@ def run(args: argparse.Namespace) -> None:
     spin_transition_start: float = 0.0
     spin_from_rpm: float = 0.0
 
-    last_brightness: int = args.brightness
-    eased_brightness: float = float(args.brightness)
+    last_brightness: int = initial_brightness
+    eased_brightness: float = float(initial_brightness)
 
     # Default mode auto-cycle state
     default_cd_start: float = 0.0  # when the CD phase started
@@ -5649,7 +6018,7 @@ def run(args: argparse.Namespace) -> None:
                 display_mode = playback_state.display_mode
                 runtime_rpm = playback_state.spin_speed
                 runtime_text_speed = playback_state.text_scroll_speed
-                runtime_brightness = playback_state.brightness
+                runtime_brightness = effective_target_brightness(playback_state)
                 stored_progress_ms = playback_state.progress_ms
                 stored_duration_ms = playback_state.duration_ms
                 fetch_time = playback_state.fetch_time
@@ -6173,6 +6542,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Duration in seconds for track change transition animation.")
     parser.add_argument("--web-port", type=int, default=5000,
                         help="Port for the web control panel (0 to disable).")
+    parser.add_argument("--web-pin", default=os.environ.get("WEB_PIN", ""),
+                        help="Optional PIN to protect the web control panel "
+                             "(or set WEB_PIN in .env). Empty disables auth.")
     parser.add_argument("--settings", type=Path, default=Path(".cache/settings.json"),
                         help="Where panel settings are persisted so brightness, "
                              "colour and mode survive a restart.")
