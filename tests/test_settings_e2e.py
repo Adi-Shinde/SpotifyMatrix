@@ -443,9 +443,15 @@ def test_icon_png_and_widget_html(tmp_path):
             for b in ('data-bright="20"', 'data-bright="40"', 'data-bright="65"', 'data-bright="90"'):
                 assert b in main_html, f"missing {b} in main panel"
             assert "/widget.apk" in main_html
-        # Test /widget.apk if the built APK is present in the repo.
+        # Test /widget.apk and /api/widget-version if built APK + version.json exist.
         apk_file = Path(sm.__file__).resolve().parent / "android_widget" / "SpotifyMatrixWidget.apk"
         if apk_file.is_file():
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/widget-version", timeout=5) as r:
+                ver = json.loads(r.read().decode("utf-8"))
+                assert r.status == 200
+                assert ver["available"] is True
+                assert ver["versionCode"] >= 5
+                assert ver["apkUrl"] == "/widget.apk"
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/widget.apk", timeout=5) as r:
                 apk_bytes = r.read()
                 assert r.status == 200

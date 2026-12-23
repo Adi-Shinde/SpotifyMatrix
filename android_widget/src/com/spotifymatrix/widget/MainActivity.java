@@ -5,9 +5,11 @@ import android.app.Activity;
 import android.appwidget.AppWidgetManager;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.view.View;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -26,6 +28,11 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -36,9 +43,14 @@ public class MainActivity extends Activity {
 
     private WebView webView;
     private LinearLayout settingsBar;
+    private LinearLayout updateBar;
+    private TextView updateText;
+    private TextView installUpdateBtn;
     private EditText urlInput;
     private EditText pinInput;
     private ValueCallback<Uri[]> filePathCallback;
+    private String pendingApkPath = "/widget.apk";
+    private boolean downloadingUpdate = false;
 
     private class PinBridge {
         @JavascriptInterface
@@ -46,6 +58,7 @@ public class MainActivity extends Activity {
             if (pin != null) {
                 MatrixWidgetProvider.saveWebPin(MainActivity.this, pin.trim());
                 MatrixWidgetProvider.refreshAsync(MainActivity.this, null);
+                checkForAppUpdate();
             }
         }
     }
@@ -58,10 +71,15 @@ public class MainActivity extends Activity {
 
         webView = findViewById(R.id.web_view);
         settingsBar = findViewById(R.id.settings_bar);
+        updateBar = findViewById(R.id.update_bar);
+        updateText = findViewById(R.id.update_text);
+        installUpdateBtn = findViewById(R.id.btn_install_update);
         urlInput = findViewById(R.id.edit_base_url);
         pinInput = findViewById(R.id.edit_web_pin);
         urlInput.setText(MatrixWidgetProvider.getBaseUrl(this));
         pinInput.setText(MatrixWidgetProvider.getWebPin(this));
+
+        installUpdateBtn.setOnClickListener(v -> downloadAndInstallUpdate());
 
         TextView pinBtn = findViewById(R.id.btn_pin_widget);
         pinBtn.setOnClickListener(v -> requestPinWidget());
@@ -69,6 +87,7 @@ public class MainActivity extends Activity {
         TextView reloadBtn = findViewById(R.id.btn_web_reload);
         reloadBtn.setOnClickListener(v -> {
             syncPinCookieAndLoad();
+            checkForAppUpdate();
             MatrixWidgetProvider.refreshAsync(this, null);
         });
 
@@ -86,11 +105,13 @@ public class MainActivity extends Activity {
             settingsBar.setVisibility(View.GONE);
             Toast.makeText(this, "Saved & loading panel", Toast.LENGTH_SHORT).show();
             syncPinCookieAndLoad();
+            checkForAppUpdate();
             MatrixWidgetProvider.refreshAsync(this, null);
         });
 
         configureWebView();
         syncPinCookieAndLoad();
+        checkForAppUpdate();
         MatrixWidgetProvider.refreshAsync(this, null);
     }
 
@@ -237,6 +258,129 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         MatrixWidgetProvider.refreshAsync(this, null);
+    }
+
+    private void checkForAppUpdate() {
+        final String base = MatrixWidgetProvider.getBaseUrl(this);
+        final String pin = MatrixWidgetProvider.getWebPin(this);
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                PackageInfo pkg = getPackageManager().getPackageInfo(getPackageName(), 0);
+                int localCode = pkg.versionCode;
+
+                URL url = new URL(base + "/api/widget-version");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(4500);
+                conn.setReadTimeout(4500);
+                if (pin != null && !pin.isEmpty()) {
+                    conn.setRequestProperty("X-Matrix-Pin", pin);
+                }
+                if (conn.getResponseCode() != 200) {
+                    return;
+                }
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+                JSONObject obj = new JSONObject(sb.toString());
+                if (!obj.optBoolean("available", false)) {
+                    return;
+                }
+                int remoteCode = obj.optInt("versionCode", 0);
+                String remoteName = obj.optString("versionName", String.valueOf(remoteCode));
+                String apkUrl = obj.optString("apkUrl", "/widget.apk");
+                if (remoteCode > localCode) {
+                    pendingApkPath = apkUrl.startsWith("/") ? apkUrl : "/" + apkUrl;
+                    runOnUiThread(() -> {
+                        updateText.setText("Update v" + remoteName + " ready");
+                        installUpdateBtn.setText("Update Now");
+                        updateBar.setVisibility(View.VISIBLE);
+                    });
+                } else {
+                    runOnUiThread(() -> updateBar.setVisibility(View.GONE));
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }).start();
+    }
+
+    private void downloadAndInstallUpdate() {
+        if (downloadingUpdate) {
+            return;
+        }
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            Intent perm = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName())
+            );
+            startActivity(perm);
+            Toast.makeText(
+                    this,
+                    "Allow installs from SpotifyMatrix, then tap Update Now again",
+                    Toast.LENGTH_LONG
+            ).show();
+            return;
+        }
+        downloadingUpdate = true;
+        installUpdateBtn.setText("Downloading...");
+        final String base = MatrixWidgetProvider.getBaseUrl(this);
+        final String pin = MatrixWidgetProvider.getWebPin(this);
+        final String apkPath = pendingApkPath;
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                File outFile = new File(getCacheDir(), ApkFileProvider.APK_FILENAME);
+                URL url = new URL(base + apkPath);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(25000);
+                if (pin != null && !pin.isEmpty()) {
+                    conn.setRequestProperty("X-Matrix-Pin", pin);
+                }
+                if (conn.getResponseCode() != 200) {
+                    throw new RuntimeException("HTTP " + conn.getResponseCode());
+                }
+                try (InputStream is = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(outFile)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                    }
+                }
+                Uri contentUri = Uri.parse("content://" + ApkFileProvider.AUTHORITY + "/" + ApkFileProvider.APK_FILENAME);
+                Intent install = new Intent(Intent.ACTION_VIEW);
+                install.setDataAndType(contentUri, "application/vnd.android.package-archive");
+                install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                runOnUiThread(() -> {
+                    downloadingUpdate = false;
+                    installUpdateBtn.setText("Install");
+                    startActivity(install);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    downloadingUpdate = false;
+                    installUpdateBtn.setText("Retry");
+                    Toast.makeText(MainActivity.this, "Update download failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }).start();
     }
 
     private void requestPinWidget() {

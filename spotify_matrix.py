@@ -60,6 +60,18 @@ LRCLIB_API_URL = "https://lrclib.net/api/get"
 LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
 LRCLIB_USER_AGENT = "SpotifyMatrix/1.0 (https://github.com/Adi-Shinde/SpotifyMatrix)"
 
+# Free keyless LyricsPlus / KPOE mirrors for real word-by-word karaoke timings.
+# Per-host 15-minute cooldown on HTTP 429 / 5xx / timeout avoids hammering any host.
+LYRICSPLUS_MIRRORS: tuple[str, ...] = (
+    "https://lyricsplus.binimum.org",
+    "https://lyricsplus.atomix.one",
+    "https://lyricsplus-seven.vercel.app",
+    "https://lyricsplus.prjktla.workers.dev",
+)
+LYRICSPLUS_COOLDOWN_S = 900.0
+_lyricsplus_cooldown: dict[str, float] = {}
+_lyricsplus_lock = threading.Lock()
+
 SPOTIFY_GREEN = (30, 215, 96)
 LYRIC_DIM_COLOR = (80, 80, 80)
 
@@ -3110,18 +3122,176 @@ def _lyrics_from_payload(
     return (lines if lines else None), words, is_instrumental
 
 
+def _parse_lyricsplus_payload(
+    data: dict[str, Any], duration_s: int = 0
+) -> tuple[list[tuple[int, str]] | None, list[list[tuple[str, int]]]]:
+    """Parse a LyricsPlus/KPOE v2 word-synced payload into (lines, words).
+
+    Groups syllable chunks into whole words keyed to each word's first-syllable
+    start_ms so len(words[i]) == len(lines[i][1].split()) holds for karaoke rendering.
+    Handles both trailing-space ('Mil','lion ') and leading-space (' world') chunks.
+    """
+    if not isinstance(data, dict):
+        return None, []
+    if str(data.get("type", "")).lower() != "word":
+        return None, []
+    raw_lines = data.get("lyrics")
+    if not isinstance(raw_lines, list) or not raw_lines:
+        return None, []
+
+    parsed: list[tuple[int, str, list[tuple[str, int]]]] = []
+    for item in raw_lines:
+        if not isinstance(item, dict):
+            continue
+        syllabus = item.get("syllabus")
+        if not isinstance(syllabus, list) or not syllabus:
+            continue
+
+        word_pairs: list[tuple[str, int]] = []
+        buf = ""
+        word_start: int | None = None
+
+        for chunk in syllabus:
+            if not isinstance(chunk, dict):
+                continue
+            raw_text = str(chunk.get("text", ""))
+            if not raw_text:
+                continue
+            try:
+                chunk_ms = int(chunk.get("time", 0))
+            except (TypeError, ValueError):
+                continue
+
+            starts_with_space = raw_text[0].isspace()
+            ends_with_space = raw_text[-1].isspace()
+            stripped = raw_text.strip()
+
+            if starts_with_space and buf:
+                word_pairs.append((buf, word_start if word_start is not None else chunk_ms))
+                buf = ""
+                word_start = None
+
+            if stripped:
+                if word_start is None:
+                    word_start = chunk_ms
+                buf += stripped
+
+            if ends_with_space and buf:
+                word_pairs.append((buf, word_start if word_start is not None else chunk_ms))
+                buf = ""
+                word_start = None
+
+        if buf:
+            fallback_ms = word_start if word_start is not None else int(item.get("time", 0) or 0)
+            word_pairs.append((buf, fallback_ms))
+
+        # Flatten any accidental internal whitespace inside a single token so
+        # word_spans' len(word_times) == len(text.split()) always matches.
+        normalized_pairs: list[tuple[str, int]] = []
+        for tok, ts in word_pairs:
+            parts = tok.split()
+            for p in parts:
+                normalized_pairs.append((p, max(0, int(ts))))
+
+        if not normalized_pairs:
+            continue
+        line_text = " ".join(w for w, _ in normalized_pairs)
+        line_ms = normalized_pairs[0][1]
+        parsed.append((line_ms, line_text, normalized_pairs))
+
+    if len(parsed) < 3:
+        return None, []
+
+    parsed.sort(key=lambda entry: entry[0])
+    # Duration guard: reject extended/remix mismatches vs the playing Spotify track.
+    if duration_s > 0 and parsed[-1][0] > (duration_s + 15) * 1000:
+        log("LyricsPlus: Word-synced timestamps exceed track duration — ignoring.", verbose=True)
+        return None, []
+
+    lines = [(t, s) for t, s, _ in parsed]
+    words = [wp for _, _, wp in parsed]
+    return lines, words
+
+
+def _mark_lyricsplus_cooldown(host: str) -> None:
+    with _lyricsplus_lock:
+        _lyricsplus_cooldown[host] = time.monotonic() + LYRICSPLUS_COOLDOWN_S
+
+
+def _lyricsplus_is_cooled_down(host: str) -> bool:
+    with _lyricsplus_lock:
+        until = _lyricsplus_cooldown.get(host, 0.0)
+        return time.monotonic() < until
+
+
+def _fetch_lyricsplus_words(
+    artist: str, track: str, album: str, duration_s: int
+) -> tuple[list[tuple[int, str]] | None, list[list[tuple[str, int]]]]:
+    """Fetch true word-by-word synced lyrics from LyricsPlus mirrors.
+
+    Applies a 15-minute per-host cooldown on HTTP 429, 5xx, or network errors.
+    """
+    clean_title = normalize_track_title(track)
+    titles = [track] if clean_title == track else [track, clean_title]
+
+    for mirror in LYRICSPLUS_MIRRORS:
+        if _lyricsplus_is_cooled_down(mirror):
+            continue
+        for title_try in titles:
+            params: dict[str, str] = {
+                "title": title_try,
+                "artist": artist,
+                "source": "lyricsplus,apple,musixmatch-word,musixmatch",
+            }
+            if album:
+                params["album"] = album
+            if duration_s > 0:
+                params["duration"] = str(duration_s)
+            url = f"{mirror}/v2/lyrics/get?{urllib.parse.urlencode(params)}"
+            req = urllib.request.Request(
+                url, headers={"User-Agent": LRCLIB_USER_AGENT}, method="GET"
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except HTTPError as exc:
+                if exc.code == 404:
+                    # Clean track miss — try normalized title if any, otherwise stop.
+                    if title_try == titles[-1]:
+                        return None, []
+                    continue
+                if exc.code == 429 or exc.code >= 500:
+                    _mark_lyricsplus_cooldown(mirror)
+                    log(f"LyricsPlus: HTTP {exc.code} from {mirror} — cooling down 15m.", verbose=True)
+                    break
+                return None, []
+            except (URLError, TimeoutError, OSError, ValueError) as exc:
+                _mark_lyricsplus_cooldown(mirror)
+                log(f"LyricsPlus: {mirror} unavailable ({exc}) — cooling down 15m.", verbose=True)
+                break
+
+            lines, words = _parse_lyricsplus_payload(data, duration_s)
+            if lines and words:
+                src = ""
+                if isinstance(data.get("metadata"), dict):
+                    src = str(data["metadata"].get("source") or "")
+                log(f"LyricsPlus: Found {len(lines)} word-synced lines (source={src or 'unknown'}).")
+                return lines, words
+            if title_try == titles[-1]:
+                return None, []
+
+    return None, []
+
+
 def fetch_lyrics(
     artist: str, track: str, album: str, duration_s: int,
     cache_dir: Path | None = None,
 ) -> tuple[list[tuple[int, str]] | None, list[list[tuple[str, int]]], bool]:
-    """Fetch synced lyrics from LRCLIB.
+    """Fetch synced lyrics: word-by-word LyricsPlus first, LRCLIB fallback.
 
     Returns (lines_or_None, per_line_word_timings, is_instrumental).
-
-    Tries, in order: the on-disk cache, an exact /api/get, an /api/get with the
-    title normalized, then /api/search. The exact endpoint requires artist,
-    track, album and duration all to match, so on its own it misses a large
-    fraction of a normal library.
+    Results are cached permanently on disk (with word_checked=True) so repeat
+    plays never re-hit external lyrics APIs.
     """
     cache_path = (
         _lyrics_cache_path(cache_dir, artist, track, duration_s) if cache_dir else None
@@ -3131,10 +3301,39 @@ def fetch_lyrics(
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             lines = [(int(t), s) for t, s in cached.get("lines") or []]
             words = [[(w, int(t)) for w, t in wl] for wl in cached.get("words") or []]
-            log("LRCLIB: Loaded lyrics from cache.", verbose=True)
-            return (lines or None), words, bool(cached.get("instrumental"))
+            instrumental = bool(cached.get("instrumental"))
+            word_checked = bool(cached.get("word_checked"))
+            # Already has word timings, already checked, or instrumental -> 0 network calls.
+            if word_checked or any(words) or instrumental:
+                log("Lyrics: Loaded from cache.", verbose=True)
+                return (lines or None), words, instrumental
+            # Upgrade legacy LRCLIB-only cache entry ONCE.
+            wp_lines, wp_words = _fetch_lyricsplus_words(artist, track, album, duration_s)
+            if wp_lines and wp_words:
+                lines, words = wp_lines, wp_words
+            try:
+                _atomic_write_json(
+                    cache_path,
+                    {"lines": lines or [], "words": words, "instrumental": instrumental, "word_checked": True},
+                )
+            except OSError:
+                pass
+            return (lines or None), words, instrumental
         except (OSError, ValueError, TypeError):
             pass  # fall through and refetch
+
+    # Try true word-by-word timestamps first (cached permanently once found).
+    wp_lines, wp_words = _fetch_lyricsplus_words(artist, track, album, duration_s)
+    if wp_lines and wp_words:
+        if cache_path:
+            try:
+                _atomic_write_json(
+                    cache_path,
+                    {"lines": wp_lines, "words": wp_words, "instrumental": False, "word_checked": True},
+                )
+            except OSError:
+                pass
+        return wp_lines, wp_words, False
 
     clean_title = normalize_track_title(track)
     attempts: list[tuple[str, dict[str, str], str]] = [
@@ -3185,6 +3384,7 @@ def fetch_lyrics(
                     "lines": lines or [],
                     "words": words,
                     "instrumental": instrumental,
+                    "word_checked": True,
                 },
             )
         except OSError:
@@ -5741,6 +5941,23 @@ def start_control_server(
 
             if parsed.path == "/" or parsed.path == "":
                 self._send_html(CONTROL_PANEL_HTML)
+            elif parsed.path == "/api/widget-version":
+                wdir = Path(__file__).resolve().parent / "android_widget"
+                apk_path = wdir / "SpotifyMatrixWidget.apk"
+                ver_path = wdir / "version.json"
+                if apk_path.is_file() and ver_path.is_file():
+                    try:
+                        meta = json.loads(ver_path.read_text(encoding="utf-8"))
+                        self._send_json({
+                            "available": True,
+                            "versionCode": int(meta.get("versionCode", 0)),
+                            "versionName": str(meta.get("versionName", "")),
+                            "apkUrl": "/widget.apk",
+                        })
+                    except (OSError, ValueError, TypeError):
+                        self._send_json({"available": False})
+                else:
+                    self._send_json({"available": False})
             elif parsed.path == "/widget.apk":
                 apk_path = Path(__file__).resolve().parent / "android_widget" / "SpotifyMatrixWidget.apk"
                 if not apk_path.is_file():

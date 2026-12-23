@@ -68,6 +68,44 @@
             android:textSize="13sp" />
     </LinearLayout>
 
+    <!-- Built-in 1-tap update banner (shown automatically when a newer APK is on the Pi) -->
+    <LinearLayout
+        android:id="@+id/update_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#0F2A1A"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="14dp"
+        android:paddingRight="12dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/update_text"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="New widget update available"
+            android:textColor="#DCFCE7"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_install_update"
+            android:layout_width="wrap_content"
+            android:layout_height="28dp"
+            android:background="@drawable/pill_active_green"
+            android:gravity="center"
+            android:paddingLeft="12dp"
+            android:paddingRight="12dp"
+            android:text="Update Now"
+            android:textColor="#DCFCE7"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
     <!-- Collapsible Server URL + Web PIN bar (hidden by default so webpage takes full screen) -->
     <LinearLayout
         android:id="@+id/settings_bar"

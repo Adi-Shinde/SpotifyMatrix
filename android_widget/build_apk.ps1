@@ -91,3 +91,12 @@ if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
 & (Join-Path $BuildTools "aapt2.exe") dump badging $OutApk | Select-Object -First 8
 $info = Get-Item $OutApk
 Write-Host "Built APK: $($info.FullName) ($($info.Length) bytes)"
+
+# Emit version.json alongside APK for the in-app 1-tap updater
+$manifestText = Get-Content (Join-Path $Root "AndroidManifest.xml") -Raw
+$vCode = [int]([regex]::Match($manifestText, 'android:versionCode="(\d+)"').Groups[1].Value)
+$vName = [regex]::Match($manifestText, 'android:versionName="([^"]+)"').Groups[1].Value
+$verJson = @{ versionCode = $vCode; versionName = $vName } | ConvertTo-Json -Compress
+$verPath = Join-Path $Root "version.json"
+[System.IO.File]::WriteAllText($verPath, $verJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "Wrote $verPath : $verJson"

@@ -710,3 +710,76 @@ def test_clock_text_style_default_original_and_visual_diff():
     crisp = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=None)
     assert orig.size == (64, 64) and crisp.size == (64, 64)
     assert orig.tobytes() != crisp.tobytes(), "original anti-aliased and crisp clock text must differ"
+
+
+# ── LyricsPlus word-by-word sync & rate-limit cooldown ───────────────
+
+def test_parse_lyricsplus_payload_groups_syllables_and_guards_duration():
+    payload = {
+        "type": "Word",
+        "lyrics": [
+            {
+                "time": 12976,
+                "syllabus": [
+                    {"time": 12976, "duration": 40, "text": "Mil"},
+                    {"time": 13016, "duration": 300, "text": "lion "},
+                    {"time": 13316, "duration": 60, "text": "dol"},
+                    {"time": 13376, "duration": 200, "text": "lar "},
+                    {"time": 13576, "duration": 200, "text": "home"},
+                ],
+            },
+            {
+                "time": 15000,
+                "syllabus": [
+                    {"time": 15000, "duration": 100, "text": "Hello"},
+                    {"time": 15250, "duration": 120, "text": " world"},
+                ],
+            },
+            {
+                "time": 17000,
+                "syllabus": [
+                    {"time": 17000, "duration": 100, "text": "Last "},
+                    {"time": 17300, "duration": 100, "text": "line"},
+                ],
+            },
+        ],
+    }
+    lines, words = sm._parse_lyricsplus_payload(payload, duration_s=180)
+    assert lines is not None and len(lines) == 3
+    assert lines[0] == (12976, "Million dollar home")
+    assert words[0] == [("Million", 12976), ("dollar", 13316), ("home", 13576)]
+    assert lines[1] == (15000, "Hello world")
+    assert words[1] == [("Hello", 15000), ("world", 15250)]
+    for (_, text), wt in zip(lines, words):
+        assert len(wt) == len(text.split())
+
+    # Reject non-word ("Line") payloads
+    assert sm._parse_lyricsplus_payload({"type": "Line", "lyrics": payload["lyrics"]}, 180) == (None, [])
+
+    # Reject duration mismatches (timestamps far beyond playing Spotify track length)
+    assert sm._parse_lyricsplus_payload(payload, duration_s=1) == (None, [])
+
+
+def test_fetch_lyricsplus_cools_down_host_on_429(monkeypatch):
+    import urllib.error
+    import urllib.request
+
+    sm._lyricsplus_cooldown.clear()
+    calls: list[str] = []
+
+    def fake_urlopen(req, timeout=6):
+        calls.append(req.full_url)
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    try:
+        # First call hits every mirror once, cooling each down for 15 min on 429
+        assert sm._fetch_lyricsplus_words("Kanye West", "30 Hours", "TLOP", 323) == (None, [])
+        assert len(calls) == len(sm.LYRICSPLUS_MIRRORS)
+
+        # Second call makes ZERO network requests because every mirror is cooled down
+        calls.clear()
+        assert sm._fetch_lyricsplus_words("Kanye West", "30 Hours", "TLOP", 323) == (None, [])
+        assert calls == []
+    finally:
+        sm._lyricsplus_cooldown.clear()
