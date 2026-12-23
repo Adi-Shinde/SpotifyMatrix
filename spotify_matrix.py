@@ -219,6 +219,7 @@ class SharedPlaybackState:
     clock_weather_enabled: bool = False
     clock_weather_city: str = ""
     clock_weather_unit: str = "F"
+    crisp_clock_text: bool = False  # False = original vintage anti-aliased clock & CD ticker text
     weather_temp: int | None = None
     weather_code: int | None = None
     weather_city_resolved: str = ""
@@ -285,6 +286,7 @@ PERSISTED_FIELDS: tuple[str, ...] = (
     "clock_weather_enabled",
     "clock_weather_city",
     "clock_weather_unit",
+    "crisp_clock_text",
     "lyrics_style",
     "smart_scroll",
     "scroll_font_size",
@@ -323,6 +325,7 @@ PERSISTING_ENDPOINTS: frozenset[str] = frozenset({
     "/api/mode",
     "/api/idle-mode",
     "/api/clock-weather",
+    "/api/clock-text-style",
     "/api/brightness",
     "/api/night-dim",
     "/api/spin-speed",
@@ -759,6 +762,9 @@ def apply_saved_settings(path: Path, state: SharedPlaybackState) -> bool:
         applied = True
     if data.get("clock_weather_unit") in ("F", "C"):
         state.clock_weather_unit = data["clock_weather_unit"]
+        applied = True
+    if isinstance(data.get("crisp_clock_text"), bool):
+        state.crisp_clock_text = data["crisp_clock_text"]
         applied = True
     if data.get("lyrics_style") in ("scroll", "pop", "karaoke"):
         state.lyrics_style = data["lyrics_style"]
@@ -2698,6 +2704,7 @@ def create_full_frame(
     accent_color: tuple[int, int, int] = SPOTIFY_GREEN,
     border_color: tuple[int, int, int] | None = None,
     line_width: int = 1,
+    crisp_text: bool = False,
 ) -> Image.Image:
     has_text = bool(display_text) and not args.no_text
     if has_text:
@@ -2738,7 +2745,7 @@ def create_full_frame(
             frame, text=display_text, scroll_x=scroll_x,
             position=args.text_position, banner_height=banner_h,
             font_size=args.text_font_size,
-            crisp=not getattr(args, "no_crisp_text", False),
+            crisp=crisp_text,
         )
 
     return frame
@@ -3994,6 +4001,15 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
       <option value="cycle">Cycle through all</option>
     </select>
     <div class="night-dim-box">
+      <div class="slider-label" style="margin-bottom:6px;">
+        <span class="name">Clock &amp; CD Text</span>
+      </div>
+      <div class="segmented" style="margin-bottom:0;">
+        <div class="seg-btn" id="clockText-original" onclick="setSetting('clock-text-style', 'original')">Original</div>
+        <div class="seg-btn" id="clockText-crisp" onclick="setSetting('clock-text-style', 'crisp')">Crisp</div>
+      </div>
+    </div>
+    <div class="night-dim-box">
       <div class="slider-label" style="align-items:center;">
         <label class="toggle" style="margin:0;">
           <input type="checkbox" id="clockWeatherEnabled" onchange="saveClockWeather()">
@@ -4530,6 +4546,12 @@ function updateUI(s) {
   function setChk(id, val) {
     const el = document.getElementById(id);
     if (el && document.activeElement !== el) el.checked = !!val;
+  }
+  const ctOrig = document.getElementById('clockText-original');
+  const ctCrisp = document.getElementById('clockText-crisp');
+  if (ctOrig && ctCrisp) {
+    ctOrig.classList.toggle('active', !s.crisp_clock_text);
+    ctCrisp.classList.toggle('active', !!s.crisp_clock_text);
   }
   setChk('clockWeatherEnabled', s.clock_weather_enabled);
   const cwCity = document.getElementById('clockWeatherCity');
@@ -5763,6 +5785,21 @@ def start_control_server(
                 log(f"Clock weather: enabled={resp['enabled']} city={resp['city']!r} unit={resp['unit']}")
                 self._send_json(resp)
 
+            elif parsed.path == "/api/clock-text-style":
+                raw = body.get("value")
+                if isinstance(raw, bool):
+                    val = raw
+                elif isinstance(raw, str) and raw.strip().lower() in ("original", "crisp"):
+                    val = raw.strip().lower() == "crisp"
+                else:
+                    self._send_json({"error": "value must be 'original' or 'crisp'"}, 400)
+                    return
+                with outer_lock:
+                    outer_state.crisp_clock_text = val
+                style = "crisp" if val else "original"
+                log(f"Clock & CD text style set to '{style}'")
+                self._send_json({"ok": True, "crisp_clock_text": val, "style": style})
+
             elif parsed.path == "/api/cd-duration":
                 val = self._num(body, 10.0, 2.0, 120.0, float)
                 if val is None:
@@ -5864,6 +5901,7 @@ def start_control_server(
                     outer_state.clock_weather_enabled = False
                     outer_state.clock_weather_city = ""
                     outer_state.clock_weather_unit = "F"
+                    outer_state.crisp_clock_text = False
                     outer_state.weather_temp = None
                     outer_state.weather_code = None
                     outer_state.cd_duration = 10.0
@@ -6148,6 +6186,7 @@ def start_control_server(
                     "clock_weather_enabled": outer_state.clock_weather_enabled,
                     "clock_weather_city": outer_state.clock_weather_city,
                     "clock_weather_unit": outer_state.clock_weather_unit,
+                    "crisp_clock_text": outer_state.crisp_clock_text,
                     "weather_temp": outer_state.weather_temp,
                     "weather_code": outer_state.weather_code,
                     "weather_city_resolved": outer_state.weather_city_resolved,
@@ -6698,6 +6737,7 @@ def run(args: argparse.Namespace) -> None:
                 accent_name = playback_state.accent_name
                 contrast_accent_color = playback_state.contrast_accent_color
                 album_accent_color = playback_state.album_accent_color
+                crisp_clock_text = playback_state.crisp_clock_text
                 clock_weather = (
                     (playback_state.weather_temp, playback_state.weather_code, playback_state.clock_weather_unit)
                     if (
@@ -6834,7 +6874,7 @@ def run(args: argparse.Namespace) -> None:
                     playback_state.effective_mode = idle_mode
                 frame = idle_screen.render(
                     size, idle_mode, is_connected, draw_accent, delta, now,
-                    crisp=not args.no_crisp_text, weather=clock_weather,
+                    crisp=crisp_clock_text, weather=clock_weather,
                 )
                 present(frame)
                 if args.once:
@@ -6878,7 +6918,7 @@ def run(args: argparse.Namespace) -> None:
                 if current_art_image is None:
                     frame = idle_screen.render(
                         size, idle_mode, is_connected, draw_accent, delta, now,
-                        crisp=not args.no_crisp_text, weather=clock_weather,
+                        crisp=crisp_clock_text, weather=clock_weather,
                     )
                 else:
                     frame = render_full_art(
@@ -6928,7 +6968,7 @@ def run(args: argparse.Namespace) -> None:
                 if effective == "idle":
                     frame = idle_screen.render(
                         size, idle_mode, is_connected, draw_accent, delta, now,
-                        crisp=not args.no_crisp_text, weather=clock_weather,
+                        crisp=crisp_clock_text, weather=clock_weather,
                     )
                     present(frame)
                     if args.once:
@@ -7046,7 +7086,7 @@ def run(args: argparse.Namespace) -> None:
             if is_idle_state:
                 new_frame = idle_screen.render(
                     size, idle_mode, is_connected, draw_accent, delta, now,
-                    crisp=not args.no_crisp_text, weather=clock_weather,
+                    crisp=crisp_clock_text, weather=clock_weather,
                 )
             else:
                 new_frame = create_full_frame(
@@ -7055,6 +7095,7 @@ def run(args: argparse.Namespace) -> None:
                     progress=ring_progress, accent_color=draw_accent,
                     border_color=draw_contrast,
                     line_width=line_width,
+                    crisp_text=crisp_clock_text,
                 )
 
             if transition_active and current_transition_mode != "none":
@@ -7072,7 +7113,7 @@ def run(args: argparse.Namespace) -> None:
                         # "what we were showing" for the blend.
                         old_frame = render_clock(
                             size, is_connected, draw_accent,
-                            crisp=not args.no_crisp_text, weather=clock_weather,
+                            crisp=crisp_clock_text, weather=clock_weather,
                         )
                     else:
                         if is_playing and not is_idle_state:
@@ -7084,6 +7125,7 @@ def run(args: argparse.Namespace) -> None:
                             progress=ring_progress, accent_color=draw_accent,
                             border_color=draw_contrast,
                             line_width=line_width,
+                            crisp_text=crisp_clock_text,
                         )
                     frame = blend_frames(old_frame, new_frame, progress, mode=current_transition_mode)
             else:

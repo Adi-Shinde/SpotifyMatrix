@@ -756,11 +756,16 @@ applies at boot before the matrix lights up.
 **🔒 Optional Web PIN** — Set `WEB_PIN=<pin>` in `.env` (or pass `--web-pin`)
 to gate the web control panel behind a PIN unlock screen and cookie session.
 
+**🕐 Clock & CD Text Style (`Original` / `Crisp`)** — Inside the **Idle Screen**
+card, choose **Original** (default — the vintage anti-aliased clock and CD
+ticker look) or **Crisp** (pixel-snapped, thresholded clock and CD ticker
+text). Lyrics crispness is unaffected.
+
 **🕐 Clock Weather (optional, OFF by default)** — Toggle **Show Weather on
 Clock** inside the **Idle Screen** card (optional city or blank for auto IP
 location, `°F`/`°C`). Keeps the exact same clock radius, tick marks, 12-hour
-format, crisp text, and discrete 1-second snapping dot — just shifts the text
-gently upward so a compact pixel icon + temperature sits at the bottom.
+format, and discrete 1-second snapping dot — just shifts the text gently
+upward so a compact pixel icon + temperature sits at the bottom.
 
 **📱 Phone Home-Screen App (PWA) & Compact Widget (`/widget`)**
 - Open `https://matrixspot.tailec6ee7.ts.net/` on your phone and tap **Add to

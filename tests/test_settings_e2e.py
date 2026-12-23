@@ -372,3 +372,24 @@ def test_icon_png_and_widget_html(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_clock_text_style_validation_persistence_and_reset(panel):
+    request, path, _, _ = panel
+    assert request("/api/state")[1]["crisp_clock_text"] is False
+    assert request("/api/clock-text-style", {"value": "vintage"})[0] == 400
+
+    status, data = request("/api/clock-text-style", {"value": "crisp"})
+    assert status == 200 and data["saved"] is True
+    assert data["crisp_clock_text"] is True and data["style"] == "crisp"
+
+    restored = sm.SharedPlaybackState()
+    assert sm.apply_saved_settings(path, restored)
+    assert restored.crisp_clock_text is True
+
+    status, data = request("/api/clock-text-style", {"value": "original"})
+    assert status == 200 and data["crisp_clock_text"] is False
+
+    request("/api/clock-text-style", {"value": "crisp"})
+    assert request("/api/reset", {})[1]["saved"] is True
+    assert request("/api/state")[1]["crisp_clock_text"] is False

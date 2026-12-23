@@ -656,3 +656,12 @@ def test_draw_scrolling_text_crisp():
     out = sm.draw_scrolling_text(frame, "Hello World", 5.0, crisp=True)
     assert out.size == (64, 16)
     assert any(v > 0 for v in out.tobytes())
+
+
+def test_clock_text_style_default_original_and_visual_diff():
+    assert sm.SharedPlaybackState().crisp_clock_text is False
+    sm._clock_face_cache.clear()
+    orig = sm.render_clock(64, True, (0, 220, 220), crisp=False, weather=None)
+    crisp = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=None)
+    assert orig.size == (64, 64) and crisp.size == (64, 64)
+    assert orig.tobytes() != crisp.tobytes(), "original anti-aliased and crisp clock text must differ"
