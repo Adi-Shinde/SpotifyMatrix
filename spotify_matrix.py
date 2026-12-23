@@ -219,6 +219,7 @@ class SharedPlaybackState:
     clock_weather_enabled: bool = False
     clock_weather_city: str = ""
     clock_weather_unit: str = "F"
+    clock_weather_layout: int = 3  # 1-7 switchable clock+weather spacing/size layouts
     crisp_clock_text: bool = False  # False = original vintage anti-aliased clock & CD ticker text
     weather_temp: int | None = None
     weather_code: int | None = None
@@ -287,6 +288,7 @@ PERSISTED_FIELDS: tuple[str, ...] = (
     "clock_weather_enabled",
     "clock_weather_city",
     "clock_weather_unit",
+    "clock_weather_layout",
     "crisp_clock_text",
     "lyrics_style",
     "smart_scroll",
@@ -766,6 +768,10 @@ def apply_saved_settings(path: Path, state: SharedPlaybackState) -> bool:
         applied = True
     if data.get("clock_weather_unit") in ("F", "C"):
         state.clock_weather_unit = data["clock_weather_unit"]
+        applied = True
+    raw_wx_layout = data.get("clock_weather_layout")
+    if isinstance(raw_wx_layout, int) and not isinstance(raw_wx_layout, bool) and 1 <= raw_wx_layout <= 7:
+        state.clock_weather_layout = raw_wx_layout
         applied = True
     if isinstance(data.get("crisp_clock_text"), bool):
         state.crisp_clock_text = data["crisp_clock_text"]
@@ -2000,6 +2006,71 @@ def render_status(
 
 _clock_face_cache: dict[tuple, Image.Image] = {}
 
+CLOCK_WEATHER_LAYOUTS: dict[int, str] = {
+    1: "Classic Small",
+    2: "Large Temp",
+    3: "Balanced Vintage",
+    4: "High-Time Bedside",
+    5: "Equal Rhythm",
+    6: "Hero Time + Paired",
+    7: "Wide Air",
+}
+
+
+def _draw_weather_icon_small(
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    code: int,
+    accent: tuple[int, int, int],
+    is_day: bool = True,
+) -> None:
+    """Original 7x7 pixel weather icon (Layout 1), with night moon, fog, and dual bolts."""
+    if code in (0, 1):
+        if is_day:
+            draw.rectangle((x + 2, y + 2, x + 4, y + 4), fill=(255, 212, 60))
+            for px, py in ((x + 3, y), (x + 3, y + 6), (x, y + 3), (x + 6, y + 3),
+                           (x + 1, y + 1), (x + 5, y + 1), (x + 1, y + 5), (x + 5, y + 5)):
+                draw.point((px, py), fill=(255, 180, 35))
+        else:
+            moon_color = (250, 228, 130)
+            for px, py in ((x + 2, y + 1), (x + 3, y + 1), (x + 1, y + 2), (x + 1, y + 3),
+                           (x + 1, y + 4), (x + 2, y + 5), (x + 3, y + 5), (x + 4, y + 4)):
+                draw.point((px, py), fill=moon_color)
+            draw.point((x + 5, y + 1), fill=(220, 230, 255))
+    elif code == 2:
+        if is_day:
+            draw.rectangle((x + 3, y + 1, x + 5, y + 3), fill=(255, 210, 60))
+        else:
+            for px, py in ((x + 4, y), (x + 3, y + 1), (x + 3, y + 2), (x + 4, y + 2), (x + 5, y + 1)):
+                draw.point((px, py), fill=(250, 228, 130))
+        draw.rectangle((x + 1, y + 3, x + 5, y + 5), fill=(195, 205, 215))
+        draw.point((x + 2, y + 2), fill=(210, 218, 228))
+        draw.point((x + 3, y + 2), fill=(210, 218, 228))
+    elif code in (45, 48):
+        draw.rectangle((x + 1, y + 1, x + 5, y + 1), fill=(195, 205, 218))
+        draw.rectangle((x, y + 3, x + 4, y + 3), fill=(165, 178, 195))
+        draw.rectangle((x + 2, y + 5, x + 6, y + 5), fill=(140, 154, 172))
+    elif code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
+        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(155, 175, 205))
+        for px, py in ((x + 1, y + 5), (x + 3, y + 5), (x + 5, y + 5), (x + 2, y + 6), (x + 4, y + 6)):
+            draw.point((px, py), fill=(70, 165, 255))
+    elif code in (71, 73, 75, 77, 85, 86):
+        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(190, 208, 228))
+        for px, py in ((x + 1, y + 5), (x + 3, y + 6), (x + 5, y + 5)):
+            draw.point((px, py), fill=(240, 248, 255))
+    elif code in (95, 96, 99):
+        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(120, 130, 155))
+        # Dual compact yellow bolts side-by-side
+        for px, py in ((x + 2, y + 4), (x + 1, y + 5), (x + 1, y + 6),
+                       (x + 5, y + 4), (x + 4, y + 5), (x + 4, y + 6)):
+            draw.point((px, py), fill=(255, 222, 60))
+    else:
+        draw.rectangle((x + 1, y + 3, x + 5, y + 5), fill=(165, 176, 192))
+        draw.rectangle((x + 2, y + 2, x + 4, y + 3), fill=(190, 200, 214))
+        draw.point((x, y + 4), fill=(150, 162, 178))
+        draw.point((x + 6, y + 4), fill=(150, 162, 178))
+
 
 def _draw_weather_icon(
     draw: ImageDraw.ImageDraw,
@@ -2078,10 +2149,13 @@ def _draw_weather_icon(
         for px, py in ((x + 1, y + 6), (x + 4, y + 7), (x + 7, y + 6)):
             draw.point((px, py), fill=(240, 248, 255))
     elif code in (95, 96, 99):
-        # Thunderstorm — dark storm cloud + bright yellow lightning bolt
+        # Thunderstorm — dark storm cloud + two smaller side-by-side yellow lightning bolts
         draw.rectangle((x + 1, y + 1, x + 7, y + 3), fill=(120, 130, 155))
         draw.rectangle((x + 2, y + 0, x + 5, y + 1), fill=(140, 150, 175))
-        for px, py in ((x + 5, y + 4), (x + 4, y + 5), (x + 5, y + 5), (x + 4, y + 6), (x + 3, y + 7), (x + 2, y + 8)):
+        for px, py in (
+            (x + 2, y + 4), (x + 1, y + 5), (x + 2, y + 5), (x + 1, y + 6),
+            (x + 6, y + 4), (x + 5, y + 5), (x + 6, y + 5), (x + 5, y + 6),
+        ):
             draw.point((px, py), fill=(255, 222, 60))
     else:
         # Cloudy (WMO 3 / other) — fluffy layered cloud
@@ -2173,20 +2247,69 @@ def _render_clock_face(
     date_h = date_bbox[3] - date_bbox[1]
 
     if weather is not None:
-        # Keep the exact circle radius, tick marks, and font sizes; shift text
-        # gently upward so the enlarged weather row sits cleanly below DATE.
-        gap = 2
-        total_h = day_h + gap + time_h + gap + date_h
-        start_y = max(7, (size - total_h - 13) // 2)
+        raw_layout = weather[4] if len(weather) >= 5 else 3
+        layout = int(raw_layout) if isinstance(raw_layout, int) and not isinstance(raw_layout, bool) and 1 <= raw_layout <= 7 else 3
+        # Per-layout vertical rhythm, icon size, temp font size, and color.
+        if layout == 1:
+            # Classic Small (1st version): 7x7 icon + size-8 temp font
+            day_to_time, time_to_date = 2, 2
+            total_h = day_h + day_to_time + time_h + time_to_date + date_h
+            start_y = max(7, (size - total_h - 10) // 2)
+            icon_size, icon_gap, date_to_wx = 7, 2, 3
+            wx_font = small_font
+            temp_color = (225, 225, 225)
+        elif layout == 2:
+            # Large Temp (2nd version, c72b017): 9x9 icon + size-9 temp font
+            day_to_time, time_to_date = 2, 2
+            total_h = day_h + day_to_time + time_h + time_to_date + date_h
+            start_y = max(7, (size - total_h - 13) // 2)
+            icon_size, icon_gap, date_to_wx = 9, 3, 6
+            wx_font = get_font(max(9, size // 7))
+            temp_color = (225, 225, 225)
+        elif layout == 4:
+            # High-Time Bedside: time sits high in the safe wide band, weather low
+            day_to_time, time_to_date = 3, 5
+            start_y = 10
+            icon_size, icon_gap, date_to_wx = 9, 3, 7
+            wx_font = small_font
+            temp_color = (225, 225, 225)
+        elif layout == 5:
+            # Equal Rhythm: strictly equal 4px gaps between all 4 rows
+            day_to_time, time_to_date = 4, 4
+            start_y = 12
+            icon_size, icon_gap, date_to_wx = 9, 4, 4
+            wx_font = small_font
+            temp_color = (225, 225, 225)
+        elif layout == 6:
+            # Hero Time + Grouped Bottom: 6px halo around time, date+weather paired
+            day_to_time, time_to_date = 6, 6
+            start_y = 9
+            icon_size, icon_gap, date_to_wx = 9, 3, 4
+            wx_font = small_font
+            temp_color = (225, 225, 225)
+        elif layout == 7:
+            # Wide Air: maximum vertical breathing room across the full dial, softer temp
+            day_to_time, time_to_date = 6, 6
+            start_y = 8
+            icon_size, icon_gap, date_to_wx = 9, 4, 7
+            wx_font = small_font
+            temp_color = (205, 205, 205)
+        else:
+            # Layout 3 — Balanced Vintage (default): 9x9 icon + size-8 temp font
+            day_to_time, time_to_date = 4, 4
+            start_y = 11
+            icon_size, icon_gap, date_to_wx = 9, 3, 5
+            wx_font = small_font
+            temp_color = (225, 225, 225)
     else:
-        gap = 2
-        total_h = day_h + gap + time_h + gap + date_h
+        day_to_time = time_to_date = 2
+        total_h = day_h + day_to_time + time_h + time_to_date + date_h
         start_y = (size - total_h) // 2
 
     day_x = (size - (day_bbox[2] - day_bbox[0])) // 2
-    time_y = start_y + day_h + gap
+    time_y = start_y + day_h + day_to_time
     time_x = (size - (time_bbox[2] - time_bbox[0])) // 2
-    date_y = time_y + time_h + gap
+    date_y = time_y + time_h + time_to_date
     date_x = (size - (date_bbox[2] - date_bbox[0])) // 2
 
     draw_text_batch(frame, [((day_x, start_y - day_bbox[1]), day_str)], small_font, accent_color, crisp=crisp)
@@ -2197,37 +2320,34 @@ def _render_clock_face(
         temp_val = weather[0]
         wmo_code = weather[1]
         is_day = bool(weather[3]) if len(weather) >= 4 else True
-        wx_font = get_font(max(9, size // 7))
         temp_str = f"{temp_val}"
         tbbox = draw.textbbox((0, 0), temp_str, font=wx_font)
         tw = tbbox[2] - tbbox[0]
         th = tbbox[3] - tbbox[1]
-        icon_w = 9
-        icon_h = 9
-        icon_gap = 3
         deg_w = 4  # 1px gap + 3px ring
-        row_w = icon_w + icon_gap + tw + deg_w
+        row_w = icon_size + icon_gap + tw + deg_w
         row_x = (size - row_w) // 2
-        wx_y = min(size - max(th, icon_h) - 6, date_y + date_h + 6)
-        _draw_weather_icon(
+        wx_y = min(size - max(th, icon_size) - 6, date_y + date_h + date_to_wx)
+        icon_fn = _draw_weather_icon_small if icon_size == 7 else _draw_weather_icon
+        icon_fn(
             draw,
             row_x,
-            wx_y + (max(th, icon_h) - icon_h) // 2,
+            wx_y + (max(th, icon_size) - icon_size) // 2,
             wmo_code,
             accent_color,
             is_day=is_day,
         )
-        tx = row_x + icon_w + icon_gap
-        ty = wx_y + (max(th, icon_h) - th) // 2
+        tx = row_x + icon_size + icon_gap
+        ty = wx_y + (max(th, icon_size) - th) // 2
         draw_text_batch(
             frame,
             [((tx, ty - tbbox[1]), temp_str)],
-            wx_font, (225, 225, 225), crisp=crisp,
+            wx_font, temp_color, crisp=crisp,
         )
         # Crisp hollow 3x3 pixel degree ring aligned with top of digits
         dx = tx + tw + 1
         dy = ty
-        draw.rectangle((dx, dy, dx + 2, dy + 2), outline=(225, 225, 225))
+        draw.rectangle((dx, dy, dx + 2, dy + 2), outline=temp_color)
 
     margin = 1
     draw.ellipse((margin, margin, size - margin - 1, size - margin - 1), outline=(50, 50, 70), width=1)
@@ -3952,6 +4072,7 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
 
   .btn-row { display: flex; gap: 12px; }
   .preset-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 8px 0 16px; }
+  .wx-layout-row { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; margin-top: 8px; }
   .preset-btn {
     background: rgba(255,255,255,0.06); border: 1px solid var(--card-border);
     color: var(--text); padding: 8px 4px; border-radius: 10px; font-size: 12px;
@@ -4093,6 +4214,21 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
           <option value="F">&deg;F</option>
           <option value="C">&deg;C</option>
         </select>
+      </div>
+      <div style="margin-top:10px;">
+        <div class="slider-label" style="margin-bottom:4px;">
+          <span class="name" style="font-size:12px;">Weather Layout</span>
+          <span class="value" id="clockWeatherLayoutLabel" style="font-size:11px;">3: Balanced Vintage</span>
+        </div>
+        <div class="wx-layout-row">
+          <button class="preset-btn" data-wx-layout="1" onclick="setClockWeatherLayout(1)">1</button>
+          <button class="preset-btn" data-wx-layout="2" onclick="setClockWeatherLayout(2)">2</button>
+          <button class="preset-btn" data-wx-layout="3" onclick="setClockWeatherLayout(3)">3</button>
+          <button class="preset-btn" data-wx-layout="4" onclick="setClockWeatherLayout(4)">4</button>
+          <button class="preset-btn" data-wx-layout="5" onclick="setClockWeatherLayout(5)">5</button>
+          <button class="preset-btn" data-wx-layout="6" onclick="setClockWeatherLayout(6)">6</button>
+          <button class="preset-btn" data-wx-layout="7" onclick="setClockWeatherLayout(7)">7</button>
+        </div>
       </div>
     </div>
   </div>
@@ -4633,6 +4769,16 @@ function updateUI(s) {
     cwBadge.textContent = (s.clock_weather_enabled && s.weather_temp !== null && s.weather_temp !== undefined)
       ? `${s.weather_temp}°${s.clock_weather_unit || 'F'}` : '';
   }
+  const wxLayoutNames = {
+    1: 'Classic Small', 2: 'Large Temp', 3: 'Balanced Vintage',
+    4: 'High-Time Bedside', 5: 'Equal Rhythm', 6: 'Hero Time + Paired', 7: 'Wide Air'
+  };
+  const cwLayout = Number(s.clock_weather_layout) || 3;
+  document.querySelectorAll('[data-wx-layout]').forEach(btn => {
+    btn.classList.toggle('active', Number(btn.dataset.wxLayout) === cwLayout);
+  });
+  const cwLayoutLbl = document.getElementById('clockWeatherLayoutLabel');
+  if (cwLayoutLbl) cwLayoutLbl.textContent = `${cwLayout}: ${wxLayoutNames[cwLayout] || 'Balanced Vintage'}`;
   setChk('smartScroll', s.smart_scroll);
   setChk('progressRing', s.progress_ring);
   setChk('artPan', s.art_pan);
@@ -4872,6 +5018,17 @@ async function saveClockWeather() {
       body: JSON.stringify(payload)
     });
     setTimeout(fetchState, 150);
+  } catch(e) {}
+}
+
+async function setClockWeatherLayout(layout) {
+  try {
+    await apiFetch('/api/clock-weather', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ layout })
+    });
+    fetchState();
   } catch(e) {}
 }
 
@@ -5834,7 +5991,18 @@ def start_control_server(
                         self._send_json({"error": "unit must be F or C"}, 400)
                         return
                     updates["clock_weather_unit"] = unit
+                if "layout" in body:
+                    layout = body["layout"]
+                    if not isinstance(layout, int) or isinstance(layout, bool) or not (1 <= layout <= 7):
+                        self._send_json({"error": "layout must be an integer 1..7"}, 400)
+                        return
+                    updates["clock_weather_layout"] = layout
                 with outer_lock:
+                    source_changed = (
+                        ("clock_weather_enabled" in updates and updates["clock_weather_enabled"] != outer_state.clock_weather_enabled)
+                        or ("clock_weather_city" in updates and updates["clock_weather_city"] != outer_state.clock_weather_city)
+                        or ("clock_weather_unit" in updates and updates["clock_weather_unit"] != outer_state.clock_weather_unit)
+                    )
                     clear_cache = (
                         ("clock_weather_city" in updates and updates["clock_weather_city"] != outer_state.clock_weather_city)
                         or ("clock_weather_unit" in updates and updates["clock_weather_unit"] != outer_state.clock_weather_unit)
@@ -5850,10 +6018,14 @@ def start_control_server(
                         "enabled": outer_state.clock_weather_enabled,
                         "city": outer_state.clock_weather_city,
                         "unit": outer_state.clock_weather_unit,
+                        "layout": outer_state.clock_weather_layout,
                     }
-                if weather_wake is not None:
+                if weather_wake is not None and source_changed:
                     weather_wake.set()
-                log(f"Clock weather: enabled={resp['enabled']} city={resp['city']!r} unit={resp['unit']}")
+                log(
+                    f"Clock weather: enabled={resp['enabled']} city={resp['city']!r} "
+                    f"unit={resp['unit']} layout={resp['layout']}"
+                )
                 self._send_json(resp)
 
             elif parsed.path == "/api/clock-text-style":
@@ -5972,6 +6144,7 @@ def start_control_server(
                     outer_state.clock_weather_enabled = False
                     outer_state.clock_weather_city = ""
                     outer_state.clock_weather_unit = "F"
+                    outer_state.clock_weather_layout = 3
                     outer_state.crisp_clock_text = False
                     outer_state.weather_temp = None
                     outer_state.weather_code = None
@@ -6258,6 +6431,7 @@ def start_control_server(
                     "clock_weather_enabled": outer_state.clock_weather_enabled,
                     "clock_weather_city": outer_state.clock_weather_city,
                     "clock_weather_unit": outer_state.clock_weather_unit,
+                    "clock_weather_layout": outer_state.clock_weather_layout,
                     "crisp_clock_text": outer_state.crisp_clock_text,
                     "weather_temp": outer_state.weather_temp,
                     "weather_code": outer_state.weather_code,
@@ -6817,6 +6991,7 @@ def run(args: argparse.Namespace) -> None:
                         playback_state.weather_code,
                         playback_state.clock_weather_unit,
                         playback_state.weather_is_day,
+                        playback_state.clock_weather_layout,
                     )
                     if (
                         playback_state.clock_weather_enabled

@@ -298,26 +298,37 @@ def test_optional_web_pin_gating(tmp_path):
 
 def test_clock_weather_validation_persistence_and_reset(panel):
     request, path, _, _ = panel
+    assert request("/api/state")[1]["clock_weather_layout"] == 3
     assert request("/api/clock-weather", {"enabled": "yes"})[0] == 400
     assert request("/api/clock-weather", {"unit": "K"})[0] == 400
     assert request("/api/clock-weather", {"city": "x" * 100})[0] == 400
+    assert request("/api/clock-weather", {"layout": 0})[0] == 400
+    assert request("/api/clock-weather", {"layout": 8})[0] == 400
+    assert request("/api/clock-weather", {"layout": "3"})[0] == 400
+    assert request("/api/clock-weather", {"layout": True})[0] == 400
 
     status, data = request("/api/clock-weather", {
-        "enabled": True, "city": "Toronto", "unit": "C",
+        "enabled": True, "city": "Toronto", "unit": "C", "layout": 6,
     })
     assert status == 200 and data["saved"] is True
-    assert data["enabled"] is True and data["city"] == "Toronto" and data["unit"] == "C"
+    assert data["enabled"] is True and data["city"] == "Toronto" and data["unit"] == "C" and data["layout"] == 6
+
+    # Changing only layout leaves city/unit/enabled untouched.
+    status2, data2 = request("/api/clock-weather", {"layout": 7})
+    assert status2 == 200 and data2["layout"] == 7 and data2["city"] == "Toronto" and data2["enabled"] is True
 
     restored = sm.SharedPlaybackState()
     assert sm.apply_saved_settings(path, restored)
     assert restored.clock_weather_enabled is True
     assert restored.clock_weather_city == "Toronto"
     assert restored.clock_weather_unit == "C"
+    assert restored.clock_weather_layout == 7
 
     assert request("/api/reset", {})[1]["saved"] is True
     st = request("/api/state")[1]
     assert st["clock_weather_enabled"] is False
     assert st["clock_weather_city"] == ""
+    assert st["clock_weather_layout"] == 3
 
 
 def test_pwa_assets_and_widget_endpoints(panel):

@@ -648,11 +648,27 @@ def test_render_clock_weather_invalidates_cache_and_stays_crisp():
     with_cloudy = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(44, 3, "F", True))
     with_fog = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(44, 45, "F", True))
     with_rain = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(48, 61, "F", True))
+    with_storm = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(27, 95, "C", True))
     assert base.size == (64, 64)
     assert base.tobytes() != with_wx.tobytes()
     assert with_wx.tobytes() != with_night.tobytes(), "clear night moon must differ from day sun"
     assert with_cloudy.tobytes() != with_fog.tobytes(), "fog (WMO 45) must differ from cloudy (WMO 3)"
     assert with_wx.tobytes() != with_rain.tobytes()
+    assert with_storm.tobytes() != with_rain.tobytes(), "dual-bolt storm must differ from rain"
+    assert with_storm.tobytes() != with_cloudy.tobytes(), "dual-bolt storm must differ from cloudy"
+
+
+def test_clock_weather_all_seven_layouts_render_and_differ():
+    assert sm.SharedPlaybackState().clock_weather_layout == 3
+    assert set(sm.CLOCK_WEATHER_LAYOUTS.keys()) == set(range(1, 8))
+    sm._clock_face_cache.clear()
+    renders = {}
+    for layout in range(1, 8):
+        img = sm.render_clock(64, True, (0, 220, 220), crisp=False, weather=(27, 95, "C", True, layout))
+        assert img.size == (64, 64)
+        renders[layout] = img.tobytes()
+    # Every layout 1..7 must produce a distinct image.
+    assert len(set(renders.values())) == 7, "all 7 clock weather layouts must be visually distinct"
 
 
 def test_draw_scrolling_text_crisp():
