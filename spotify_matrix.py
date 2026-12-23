@@ -222,6 +222,7 @@ class SharedPlaybackState:
     crisp_clock_text: bool = False  # False = original vintage anti-aliased clock & CD ticker text
     weather_temp: int | None = None
     weather_code: int | None = None
+    weather_is_day: bool = True
     weather_city_resolved: str = ""
     # Optional scheduled night dimming (local time)
     night_dim_enabled: bool = False
@@ -475,8 +476,8 @@ def compute_karaoke_palette(
 WEATHER_POLL_SECONDS = 1200.0  # 20 min
 
 
-def fetch_weather(city: str = "", unit: str = "F") -> tuple[int, int, str] | None:
-    """Fetch (temp_int, wmo_code, resolved_city) from Open-Meteo (free, no key)."""
+def fetch_weather(city: str = "", unit: str = "F") -> tuple[int, int, bool, str] | None:
+    """Fetch (temp_int, wmo_code, is_day, resolved_city) from Open-Meteo (free, no key)."""
     temp_unit = "celsius" if unit == "C" else "fahrenheit"
     lat: float | None = None
     lon: float | None = None
@@ -523,7 +524,7 @@ def fetch_weather(city: str = "", unit: str = "F") -> tuple[int, int, str] | Non
             + urllib.parse.urlencode({
                 "latitude": f"{lat:.4f}",
                 "longitude": f"{lon:.4f}",
-                "current": "temperature_2m,weather_code",
+                "current": "temperature_2m,weather_code,is_day",
                 "temperature_unit": temp_unit,
             })
         )
@@ -533,7 +534,8 @@ def fetch_weather(city: str = "", unit: str = "F") -> tuple[int, int, str] | Non
         current = resp.json().get("current") or {}
         if "temperature_2m" not in current or "weather_code" not in current:
             return None
-        return int(round(float(current["temperature_2m"]))), int(current["weather_code"]), resolved_city
+        is_day = bool(int(current.get("is_day", 1)))
+        return int(round(float(current["temperature_2m"]))), int(current["weather_code"]), is_day, resolved_city
     except Exception as exc:
         log(f"Weather: fetch failed: {exc}", verbose=True)
         return None
@@ -563,16 +565,18 @@ def poll_weather(
         if cfg != last_cfg or last_fetch == 0.0 or (now - last_fetch) >= WEATHER_POLL_SECONDS:
             result = fetch_weather(city, unit)
             if result is not None:
-                temp, code, resolved = result
+                temp, code, is_day, resolved = result
                 with state_lock:
                     # Only apply if settings didn't change mid-flight.
                     if state.clock_weather_enabled and (state.clock_weather_city, state.clock_weather_unit) == cfg:
                         state.weather_temp = temp
                         state.weather_code = code
+                        state.weather_is_day = is_day
                         state.weather_city_resolved = resolved
                 last_cfg = cfg
                 last_fetch = time.monotonic()
-                log(f"Weather: {temp}°{unit} (WMO {code}) {resolved}".strip())
+                day_tag = "day" if is_day else "night"
+                log(f"Weather: {temp}°{unit} (WMO {code}, {day_tag}) {resolved}".strip())
             else:
                 # Retry in 2 minutes on transient failure.
                 wake_event.wait(timeout=120.0)
@@ -1998,38 +2002,94 @@ _clock_face_cache: dict[tuple, Image.Image] = {}
 
 
 def _draw_weather_icon(
-    draw: ImageDraw.ImageDraw, x: int, y: int, code: int, accent: tuple[int, int, int]
+    draw: ImageDraw.ImageDraw,
+    x: int,
+    y: int,
+    code: int,
+    accent: tuple[int, int, int],
+    is_day: bool = True,
 ) -> None:
-    """Tiny 6x6 pixel weather icon — no Unicode emojis that render as tofu."""
+    """Crisp 9x9 pixel weather icon — no Unicode emojis that render as tofu."""
     if code in (0, 1):
-        # Clear / sunny
-        draw.rectangle((x + 2, y + 2, x + 4, y + 4), fill=(255, 210, 60))
-        for px, py in ((x + 3, y), (x + 3, y + 6), (x, y + 3), (x + 6, y + 3)):
-            draw.point((px, py), fill=(255, 190, 40))
+        if is_day:
+            # Sunny (clear day) — warm glowing sun with 8 rays
+            draw.rectangle((x + 3, y + 3, x + 5, y + 5), fill=(255, 212, 60))
+            for px, py in (
+                (x + 4, y + 2), (x + 4, y + 6), (x + 2, y + 4), (x + 6, y + 4),
+            ):
+                draw.point((px, py), fill=(255, 224, 95))
+            for px, py in (
+                (x + 4, y), (x + 4, y + 8), (x, y + 4), (x + 8, y + 4),
+                (x + 1, y + 1), (x + 7, y + 1), (x + 1, y + 7), (x + 7, y + 7),
+            ):
+                draw.point((px, py), fill=(255, 180, 35))
+        else:
+            # Clear night — pale gold crescent moon + subtle star twinkles
+            moon_rows = (
+                "  ###    ",
+                " ####    ",
+                "###      ",
+                "###      ",
+                "###      ",
+                "####     ",
+                " #####   ",
+                "  ####   ",
+                "         ",
+            )
+            moon_color = (250, 228, 130)
+            for ry, row in enumerate(moon_rows):
+                for rx, ch in enumerate(row):
+                    if ch == "#":
+                        draw.point((x + rx, y + ry), fill=moon_color)
+            draw.point((x + 7, y + 1), fill=(220, 230, 255))
+            draw.point((x + 6, y + 4), fill=(170, 185, 220))
     elif code == 2:
-        # Partly cloudy
-        draw.rectangle((x + 3, y + 1, x + 5, y + 3), fill=(255, 210, 60))
-        draw.rectangle((x + 1, y + 3, x + 4, y + 5), fill=(195, 205, 215))
-        draw.point((x + 2, y + 2), fill=(195, 205, 215))
+        # Partly cloudy — sun (day) or crescent moon (night) behind a cloud
+        if is_day:
+            draw.rectangle((x + 4, y + 1, x + 7, y + 4), fill=(255, 210, 60))
+            for px, py in ((x + 6, y), (x + 8, y + 2)):
+                draw.point((px, py), fill=(255, 180, 35))
+        else:
+            moon_color = (250, 228, 130)
+            for px, py in (
+                (x + 5, y), (x + 6, y), (x + 4, y + 1), (x + 4, y + 2),
+                (x + 5, y + 3), (x + 6, y + 3), (x + 7, y + 2),
+            ):
+                draw.point((px, py), fill=moon_color)
+        draw.rectangle((x + 1, y + 4, x + 7, y + 7), fill=(190, 200, 212))
+        draw.rectangle((x + 2, y + 3, x + 5, y + 4), fill=(210, 218, 228))
+        draw.point((x, y + 5), fill=(175, 186, 200))
+        draw.point((x, y + 6), fill=(175, 186, 200))
+    elif code in (45, 48):
+        # Dedicated fog icon (WMO 45 / 48 ONLY) — 3 staggered mist bars
+        draw.rectangle((x + 1, y + 2, x + 7, y + 2), fill=(195, 205, 218))
+        draw.rectangle((x + 0, y + 4, x + 6, y + 4), fill=(165, 178, 195))
+        draw.rectangle((x + 2, y + 6, x + 8, y + 6), fill=(140, 154, 172))
     elif code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
-        # Rain / drizzle
-        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(155, 175, 205))
-        draw.point((x + 2, y + 5), fill=(80, 170, 255))
-        draw.point((x + 4, y + 5), fill=(80, 170, 255))
+        # Rain / drizzle — cloud + 3 blue raindrops
+        draw.rectangle((x + 1, y + 2, x + 7, y + 4), fill=(150, 170, 200))
+        draw.rectangle((x + 2, y + 1, x + 5, y + 2), fill=(170, 188, 214))
+        for px, py in ((x + 2, y + 6), (x + 1, y + 7), (x + 4, y + 6), (x + 6, y + 6), (x + 5, y + 7)):
+            draw.point((px, py), fill=(70, 165, 255))
     elif code in (71, 73, 75, 77, 85, 86):
-        # Snow
-        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(190, 205, 225))
-        draw.point((x + 2, y + 5), fill=(235, 245, 255))
-        draw.point((x + 4, y + 5), fill=(235, 245, 255))
+        # Snow — pale icy cloud + 3 crisp snowflakes
+        draw.rectangle((x + 1, y + 2, x + 7, y + 4), fill=(185, 202, 222))
+        draw.rectangle((x + 2, y + 1, x + 5, y + 2), fill=(210, 224, 240))
+        for px, py in ((x + 1, y + 6), (x + 4, y + 7), (x + 7, y + 6)):
+            draw.point((px, py), fill=(240, 248, 255))
     elif code in (95, 96, 99):
-        # Thunderstorm
-        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(130, 140, 165))
-        draw.line((x + 3, y + 4, x + 2, y + 6), fill=(255, 220, 70), width=1)
-        draw.point((x + 4, y + 5), fill=(255, 220, 70))
+        # Thunderstorm — dark storm cloud + bright yellow lightning bolt
+        draw.rectangle((x + 1, y + 1, x + 7, y + 3), fill=(120, 130, 155))
+        draw.rectangle((x + 2, y + 0, x + 5, y + 1), fill=(140, 150, 175))
+        for px, py in ((x + 5, y + 4), (x + 4, y + 5), (x + 5, y + 5), (x + 4, y + 6), (x + 3, y + 7), (x + 2, y + 8)):
+            draw.point((px, py), fill=(255, 222, 60))
     else:
-        # Cloudy / fog
-        draw.rectangle((x + 1, y + 2, x + 5, y + 4), fill=(170, 180, 195))
-        draw.rectangle((x + 2, y + 1, x + 4, y + 2), fill=(190, 200, 215))
+        # Cloudy (WMO 3 / other) — fluffy layered cloud
+        draw.rectangle((x + 1, y + 4, x + 7, y + 6), fill=(165, 176, 192))
+        draw.rectangle((x + 2, y + 2, x + 6, y + 4), fill=(190, 200, 214))
+        draw.rectangle((x + 0, y + 5, x + 8, y + 6), fill=(150, 162, 178))
+        draw.point((x + 3, y + 1), fill=(205, 214, 226))
+        draw.point((x + 4, y + 1), fill=(205, 214, 226))
 
 
 def render_clock(
@@ -2038,7 +2098,7 @@ def render_clock(
     accent_color: tuple[int, int, int] = SPOTIFY_GREEN,
     *,
     crisp: bool = True,
-    weather: tuple[int, int, str] | None = None,
+    weather: tuple[Any, ...] | None = None,
 ) -> Image.Image:
     """Clock frame. The static face is cached; only the discrete 1s dot and
     connection pulse are drawn per frame.
@@ -2092,7 +2152,7 @@ def _render_clock_face(
     now: datetime.datetime,
     *,
     crisp: bool = True,
-    weather: tuple[int, int, str] | None = None,
+    weather: tuple[Any, ...] | None = None,
 ) -> Image.Image:
     frame = Image.new("RGB", (size, size), (0, 0, 0))
     draw = ImageDraw.Draw(frame)
@@ -2114,10 +2174,10 @@ def _render_clock_face(
 
     if weather is not None:
         # Keep the exact circle radius, tick marks, and font sizes; shift text
-        # gently upward so the compact weather row sits cleanly at the bottom.
+        # gently upward so the enlarged weather row sits cleanly below DATE.
         gap = 2
         total_h = day_h + gap + time_h + gap + date_h
-        start_y = max(7, (size - total_h - 10) // 2)
+        start_y = max(7, (size - total_h - 13) // 2)
     else:
         gap = 2
         total_h = day_h + gap + time_h + gap + date_h
@@ -2134,30 +2194,40 @@ def _render_clock_face(
     draw_text_batch(frame, [((date_x, date_y - date_bbox[1]), date_str)], small_font, (180, 180, 180), crisp=crisp)
 
     if weather is not None:
-        temp_val, wmo_code, _unit = weather
-        # Use small_font (same clean 8px font as DAY/DATE) and draw a crisp
-        # 3x3 pixel degree ring instead of Unicode '°' (which smears at small sizes).
+        temp_val = weather[0]
+        wmo_code = weather[1]
+        is_day = bool(weather[3]) if len(weather) >= 4 else True
+        wx_font = get_font(max(9, size // 7))
         temp_str = f"{temp_val}"
-        tbbox = draw.textbbox((0, 0), temp_str, font=small_font)
+        tbbox = draw.textbbox((0, 0), temp_str, font=wx_font)
         tw = tbbox[2] - tbbox[0]
         th = tbbox[3] - tbbox[1]
-        icon_w = 7
+        icon_w = 9
+        icon_h = 9
         icon_gap = 3
         deg_w = 4  # 1px gap + 3px ring
         row_w = icon_w + icon_gap + tw + deg_w
         row_x = (size - row_w) // 2
-        wx_y = min(size - max(th, 7) - 6, date_y + date_h + 3)
-        _draw_weather_icon(draw, row_x, wx_y + max(0, (th - 6) // 2), wmo_code, accent_color)
+        wx_y = min(size - max(th, icon_h) - 6, date_y + date_h + 6)
+        _draw_weather_icon(
+            draw,
+            row_x,
+            wx_y + (max(th, icon_h) - icon_h) // 2,
+            wmo_code,
+            accent_color,
+            is_day=is_day,
+        )
         tx = row_x + icon_w + icon_gap
+        ty = wx_y + (max(th, icon_h) - th) // 2
         draw_text_batch(
             frame,
-            [((tx, wx_y - tbbox[1]), temp_str)],
-            small_font, (220, 220, 220), crisp=crisp,
+            [((tx, ty - tbbox[1]), temp_str)],
+            wx_font, (225, 225, 225), crisp=crisp,
         )
-        # Crisp hollow 3x3 pixel degree ring
+        # Crisp hollow 3x3 pixel degree ring aligned with top of digits
         dx = tx + tw + 1
-        dy = wx_y
-        draw.rectangle((dx, dy, dx + 2, dy + 2), outline=(220, 220, 220))
+        dy = ty
+        draw.rectangle((dx, dy, dx + 2, dy + 2), outline=(225, 225, 225))
 
     margin = 1
     draw.ellipse((margin, margin, size - margin - 1, size - margin - 1), outline=(50, 50, 70), width=1)
@@ -5774,6 +5844,7 @@ def start_control_server(
                     if clear_cache or not outer_state.clock_weather_enabled:
                         outer_state.weather_temp = None
                         outer_state.weather_code = None
+                        outer_state.weather_is_day = True
                     resp = {
                         "ok": True,
                         "enabled": outer_state.clock_weather_enabled,
@@ -5904,6 +5975,7 @@ def start_control_server(
                     outer_state.crisp_clock_text = False
                     outer_state.weather_temp = None
                     outer_state.weather_code = None
+                    outer_state.weather_is_day = True
                     outer_state.cd_duration = 10.0
                     outer_state.progress_ring = True
                     outer_state.art_pan = False
@@ -6189,6 +6261,7 @@ def start_control_server(
                     "crisp_clock_text": outer_state.crisp_clock_text,
                     "weather_temp": outer_state.weather_temp,
                     "weather_code": outer_state.weather_code,
+                    "weather_is_day": outer_state.weather_is_day,
                     "weather_city_resolved": outer_state.weather_city_resolved,
                     "cd_duration": outer_state.cd_duration,
                     "progress_ring": outer_state.progress_ring,
@@ -6739,7 +6812,12 @@ def run(args: argparse.Namespace) -> None:
                 album_accent_color = playback_state.album_accent_color
                 crisp_clock_text = playback_state.crisp_clock_text
                 clock_weather = (
-                    (playback_state.weather_temp, playback_state.weather_code, playback_state.clock_weather_unit)
+                    (
+                        playback_state.weather_temp,
+                        playback_state.weather_code,
+                        playback_state.clock_weather_unit,
+                        playback_state.weather_is_day,
+                    )
                     if (
                         playback_state.clock_weather_enabled
                         and playback_state.weather_temp is not None

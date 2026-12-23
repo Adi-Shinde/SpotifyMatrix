@@ -765,7 +765,9 @@ text). Lyrics crispness is unaffected.
 Clock** inside the **Idle Screen** card (optional city or blank for auto IP
 location, `°F`/`°C`). Keeps the exact same clock radius, tick marks, 12-hour
 format, and discrete 1-second snapping dot — just shifts the text gently
-upward so a compact pixel icon + temperature sits at the bottom.
+upward so an enlarged 9×9 pixel icon + temperature sits cleanly below the date.
+Uses Open-Meteo `is_day` to swap clear/partly-cloudy nights to a **crescent
+moon**, and draws a dedicated **fog** mist-bar icon for WMO codes `45`/`48`.
 
 **📱 Phone Home-Screen App (PWA) & Compact Widget (`/widget`)**
 - Open `https://matrixspot.tailec6ee7.ts.net/` on your phone and tap **Add to

@@ -644,9 +644,14 @@ def test_render_clock_weather_invalidates_cache_and_stays_crisp():
     sm._clock_face_cache.clear()
     base = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=None)
     with_wx = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(72, 0, "F"))
-    with_rain = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(48, 61, "F"))
+    with_night = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(72, 0, "F", False))
+    with_cloudy = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(44, 3, "F", True))
+    with_fog = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(44, 45, "F", True))
+    with_rain = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(48, 61, "F", True))
     assert base.size == (64, 64)
     assert base.tobytes() != with_wx.tobytes()
+    assert with_wx.tobytes() != with_night.tobytes(), "clear night moon must differ from day sun"
+    assert with_cloudy.tobytes() != with_fog.tobytes(), "fog (WMO 45) must differ from cloudy (WMO 3)"
     assert with_wx.tobytes() != with_rain.tobytes()
 
 
