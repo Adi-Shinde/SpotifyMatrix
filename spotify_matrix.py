@@ -351,6 +351,7 @@ PERSISTING_ENDPOINTS: frozenset[str] = frozenset({
     "/api/save-settings",
     "/brightness",
     "/sleep",
+    "/night-dim",
     "/accent",
 })
 
@@ -5495,11 +5496,32 @@ WIDGET_PAGE_HTML = """<!DOCTYPE html>
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   }
   .widget {
+    position: relative; overflow: hidden;
     max-width: 380px; margin: 0 auto; background: #141418;
-    border: 1px solid var(--border); border-radius: 20px; padding: 16px;
+    border: 1.5px solid transparent; border-radius: 22px; padding: 16px;
     display: flex; flex-direction: column; gap: 14px;
+    box-shadow: 0 14px 40px rgba(0,0,0,0.5);
   }
-  .top { display: flex; justify-content: space-between; align-items: center; }
+  .widget::before {
+    content: ""; position: absolute; inset: 0;
+    background-image: var(--art-url, none);
+    background-size: cover; background-position: center;
+    filter: blur(24px) saturate(1.4) brightness(0.38);
+    transform: scale(1.18); z-index: 0; pointer-events: none;
+  }
+  .widget::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(135deg, var(--album-wash, rgba(30,215,96,0.12)), rgba(10,10,14,0.72) 55%, var(--contrast-wash, rgba(0,220,220,0.18)));
+    z-index: 0; pointer-events: none;
+  }
+  .widget > * { position: relative; z-index: 1; }
+  .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .top-right { display: flex; align-items: center; gap: 8px; }
+  .night-chip {
+    background: rgba(255,255,255,0.08); border: 1px solid var(--border); color: #e4e4e7;
+    padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .night-chip.active { background: rgba(129,140,248,0.24); border-color: #818cf8; color: #c7d2fe; }
   .brand { font-size: 13px; font-weight: 700; letter-spacing: 0.3px; }
   .full-link { font-size: 11px; color: #a1a1aa; text-decoration: none; }
   .row-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.9px; color: #8b8b93; margin-bottom: 6px; display: flex; justify-content: space-between; }
@@ -5525,10 +5547,13 @@ WIDGET_PAGE_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<div class="widget">
+<div class="widget" id="wCard">
   <div class="top">
     <span class="brand">SpotifyMatrix</span>
-    <a class="full-link" href="/">Full panel &rarr;</a>
+    <div class="top-right">
+      <button class="night-chip" id="wNight" onclick="hit('/night-dim?set=toggle')">&#9790; Night</button>
+      <a class="full-link" href="/">Full panel &rarr;</a>
+    </div>
   </div>
   <div>
     <div class="row-label"><span>Display Mode</span><span id="wEff"></span></div>
@@ -5570,9 +5595,23 @@ async function sync() {
     const r = await fetch('/api/widget');
     if (!r.ok) return;
     const s = await r.json();
-    const [cr,cg,cb] = s.accent_rgb || [0,220,220];
-    document.documentElement.style.setProperty('--accent', `rgb(${cr},${cg},${cb})`);
-    document.documentElement.style.setProperty('--accent-dim', `rgba(${cr},${cg},${cb},0.16)`);
+    const [cr,cg,cb] = s.contrast_accent_rgb || s.accent_rgb || [0,220,220];
+    const [ar,ag,ab] = s.album_accent_rgb || [30,215,96];
+    const [accr,accg,accb] = s.accent_rgb || [cr,cg,cb];
+    document.documentElement.style.setProperty('--accent', `rgb(${accr},${accg},${accb})`);
+    document.documentElement.style.setProperty('--accent-dim', `rgba(${accr},${accg},${accb},0.20)`);
+    document.documentElement.style.setProperty('--contrast-wash', `rgba(${cr},${cg},${cb},0.22)`);
+    document.documentElement.style.setProperty('--album-wash', `rgba(${ar},${ag},${ab},0.22)`);
+    document.documentElement.style.setProperty('--art-url', s.image_url ? `url("${s.image_url}")` : 'none');
+    const card = document.getElementById('wCard');
+    if (card) {
+      card.style.background = `linear-gradient(#121216, #121216) padding-box, linear-gradient(135deg, rgba(${cr},${cg},${cb},0.85), rgba(${ar},${ag},${ab},0.85)) border-box`;
+    }
+    const night = document.getElementById('wNight');
+    if (night) {
+      night.classList.toggle('active', !!s.night_dim_enabled);
+      night.innerHTML = s.night_dim_active ? '&#9790; Night On' : '&#9790; Night';
+    }
     document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('active', b.dataset.mode === s.display_mode));
     document.getElementById('wEff').textContent = s.effective_mode || '';
     const off = document.getElementById('wOff');
@@ -5712,6 +5751,8 @@ def start_control_server(
                         "effective_mode": outer_state.effective_mode,
                         "brightness": outer_state.brightness,
                         "effective_brightness": effective_target_brightness(outer_state),
+                        "night_dim_enabled": outer_state.night_dim_enabled,
+                        "night_dim_brightness": outer_state.night_dim_brightness,
                         "night_dim_active": (
                             outer_state.night_dim_enabled
                             and is_in_time_window(
@@ -5729,6 +5770,8 @@ def start_control_server(
                         "accent_name": outer_state.accent_name,
                         "accent_rgb": list(outer_state.accent_color),
                         "contrast_accent_rgb": list(outer_state.contrast_accent_color),
+                        "album_accent_rgb": list(outer_state.album_accent_color),
+                        "image_url": outer_state.image_url,
                         "title": outer_state.title,
                         "artist": outer_state.artist,
                     }
@@ -5775,6 +5818,39 @@ def start_control_server(
                     sleeping_now = outer_state.sleeping
                 log(f"Sleep set to {sleeping_now} via URL")
                 self._send_json({"ok": True, "sleeping": sleeping_now})
+            elif parsed.path == "/night-dim":
+                params = urllib.parse.parse_qs(parsed.query)
+                val_n = params.get("set", [""])[0].strip().lower()
+                with outer_lock:
+                    if val_n == "toggle":
+                        outer_state.night_dim_enabled = not outer_state.night_dim_enabled
+                    elif val_n in ("on", "true", "1"):
+                        outer_state.night_dim_enabled = True
+                    elif val_n in ("off", "false", "0"):
+                        outer_state.night_dim_enabled = False
+                    else:
+                        self._send_json({"error": "Use ?set=on|off|toggle"}, 400)
+                        return
+                    enabled_now = outer_state.night_dim_enabled
+                    active_now = enabled_now and is_in_time_window(
+                        datetime.datetime.now().hour * 60 + datetime.datetime.now().minute,
+                        outer_state.night_dim_start,
+                        outer_state.night_dim_end,
+                    )
+                    eff = effective_target_brightness(outer_state)
+                    sleeping_now = outer_state.sleeping
+                if not sleeping_now:
+                    try:
+                        outer_display.set_brightness(eff)
+                    except Exception:
+                        pass
+                log(f"Night dim set to {enabled_now} via URL (active={active_now}, eff={eff}%)")
+                self._send_json({
+                    "ok": True,
+                    "enabled": enabled_now,
+                    "night_dim_active": active_now,
+                    "effective_brightness": eff,
+                })
             elif parsed.path == "/accent":
                 params = urllib.parse.parse_qs(parsed.query)
                 val = params.get("set", [""])[0].strip().lower()

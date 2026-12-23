@@ -338,9 +338,18 @@ def test_pwa_assets_and_widget_endpoints(panel):
     assert st_code == 200
     assert {
         "display_mode", "brightness", "sleeping", "accent_name",
-        "is_playing", "night_dim_active", "clock_weather_enabled",
+        "is_playing", "night_dim_enabled", "night_dim_brightness",
+        "night_dim_active", "clock_weather_enabled",
         "weather_temp", "clock_weather_unit", "lyrics_style",
+        "album_accent_rgb", "contrast_accent_rgb", "image_url",
     } <= set(w_data.keys())
+
+    # GET /night-dim?set=
+    assert request("/night-dim?set=on")[1]["enabled"] is True
+    assert json.loads(path.read_text())["night_dim_enabled"] is True
+    assert request("/night-dim?set=toggle")[1]["enabled"] is False
+    assert request("/night-dim?set=off")[1]["enabled"] is False
+    assert request("/night-dim?set=maybe")[0] == 400
 
     # GET /brightness?set= and ?step=
     assert request("/brightness?set=30")[1]["brightness"] == 30
@@ -386,6 +395,7 @@ def test_icon_png_and_widget_html(tmp_path):
                 assert b in html, f"missing brightness preset {b} in /widget"
             for a in ("contrast", "auto", "neon", "spotify"):
                 assert f"/accent?set={a}" in html, f"missing accent preset {a} in /widget"
+            assert "/night-dim?set=toggle" in html
             # Ensure NO playback controls on the widget page.
             assert "/api/playback" not in html
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
