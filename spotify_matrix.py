@@ -1820,18 +1820,18 @@ def extract_contrast_accent_color(
                 return min(d, 1.0 - d)
 
             contrast_hue = max(
-                ((opposite - 0.13) % 1.0, (opposite + 0.13) % 1.0),
+                ((opposite - 0.07) % 1.0, (opposite + 0.07) % 1.0),
                 key=lambda cand: _hue_gap(cand, second_hue),
             )
 
-        sat = 0.85
+        # Keep contrast accents luminous and harmonious on dark LED panels &
+        # dark phone widgets (avoid dark muddy blue/violet on bright orange art).
         if avg_luma < 100:
-            val = 0.98
+            sat, val = 0.80, 1.00
         elif avg_luma < 170:
-            val = 0.92
+            sat, val = 0.78, 0.96
         else:
-            sat = 0.95
-            val = 0.72
+            sat, val = 0.74, 0.92
 
         # A near-grey cover only has a faint cast to derive a hue from, so the
         # answer has to be forced vivid or it reads as another grey on the panel.
@@ -1841,15 +1841,14 @@ def extract_contrast_accent_color(
         r, g, b = colorsys.hsv_to_rgb(contrast_hue, sat, val)
         c_r, c_g, c_b = int(r * 255), int(g * 255), int(b * 255)
 
-        # Ensure luminance separation of at least 50 units
-        contrast_luma = 0.299 * c_r + 0.587 * c_g + 0.114 * c_b
-        if abs(contrast_luma - avg_luma) < 50:
-            if avg_luma > 128:
-                c_r, c_g, c_b = int(c_r * 0.75), int(c_g * 0.75), int(c_b * 0.75)
-            else:
-                c_r = min(255, int(c_r * 1.25) or 220)
-                c_g = min(255, int(c_g * 1.25) or 220)
-                c_b = min(255, int(c_b * 1.25) or 220)
+        # Perceptual luminance floor so blue/violet complements glow cleanly as
+        # electric sky-blue / soft periwinkle instead of murky dark blue.
+        luma = 0.2126 * c_r + 0.7152 * c_g + 0.0722 * c_b
+        if luma < 135.0:
+            t = min(0.55, (145.0 - luma) / max(1.0, 255.0 - luma))
+            c_r = int(round(c_r + (255 - c_r) * t))
+            c_g = int(round(c_g + (255 - c_g) * t))
+            c_b = int(round(c_b + (255 - c_b) * t))
 
         colour = (c_r, c_g, c_b)
 
@@ -5621,7 +5620,9 @@ async function sync() {
     const night = document.getElementById('wNight');
     if (night) {
       night.classList.toggle('active', !!s.night_dim_enabled);
-      night.innerHTML = s.night_dim_active ? '&#9790; Night On' : '&#9790; Night';
+      night.innerHTML = (s.night_dim_enabled && s.night_dim_active)
+        ? '&#9790; Dim'
+        : (s.night_dim_enabled ? '&#9790; Auto' : '&#9790; Off');
     }
     document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('active', b.dataset.mode === s.display_mode));
     document.getElementById('wEff').textContent = s.effective_mode || '';

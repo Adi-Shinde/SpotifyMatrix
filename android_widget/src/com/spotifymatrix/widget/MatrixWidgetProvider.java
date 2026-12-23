@@ -198,18 +198,18 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         int albumText = liftReadable(albumCol);
         int accentText = liftReadable(accentCol);
 
-        // Layer 0: Smooth Gaussian-like blurred album cover + dual Album/Contrast glow & gradient border
+        // Layer 0: Smooth Gaussian-like blurred album cover + dual Album/Active-Accent glow & gradient border
         int cardW = 360;
         int cardH = isTall ? 280 : 210;
         views.setImageViewBitmap(
                 R.id.bg_card,
-                renderCardBackground(cardW, cardH, art, albumCol, contrastCol, snap.online, snap.sleeping)
+                renderCardBackground(cardW, cardH, art, albumCol, accentCol, snap.online, snap.sleeping)
         );
 
         // Hero thumbnail: sharp rounded album cover or glowing matrix vinyl emblem
         views.setImageViewBitmap(
                 R.id.album_art,
-                renderHeroThumbnail(art, albumCol, contrastCol, snap.isPlaying && art != null, snap.sleeping)
+                renderHeroThumbnail(art, albumCol, accentCol, snap.isPlaying && art != null, snap.sleeping)
         );
 
         // Text hierarchy
@@ -222,16 +222,20 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
                 : (snap.sleeping ? Color.parseColor("#FCA5A5") : accentText);
         views.setTextColor(R.id.meta_text, metaColor);
 
-        // Night Dim toggle pill
+        // Night Dim toggle pill — crystal-clear 3 states: Off / Auto (armed) / Dim (active now)
         boolean nightOn = snap.online && snap.nightDimEnabled;
-        if (nightOn) {
+        if (nightOn && snap.nightDimActive) {
             views.setImageViewBitmap(R.id.bg_btn_night, renderPillBitmap(104, 36, NIGHT_INDIGO_RGB, true, null));
-            views.setTextViewText(R.id.txt_btn_night, snap.nightDimActive ? "\u263E On" : "\u263E Night");
+            views.setTextViewText(R.id.txt_btn_night, "\u263E Dim");
+            views.setTextColor(R.id.txt_btn_night, Color.parseColor("#FFFFFF"));
+        } else if (nightOn) {
+            views.setImageViewBitmap(R.id.bg_btn_night, renderPillBitmap(104, 36, NIGHT_INDIGO_RGB, true, null));
+            views.setTextViewText(R.id.txt_btn_night, "\u263E Auto");
             views.setTextColor(R.id.txt_btn_night, Color.parseColor("#E0E7FF"));
         } else {
             views.setImageViewResource(R.id.bg_btn_night, R.drawable.pill_idle);
-            views.setTextViewText(R.id.txt_btn_night, "\u263E Night");
-            views.setTextColor(R.id.txt_btn_night, Color.parseColor("#D4D4D8"));
+            views.setTextViewText(R.id.txt_btn_night, "\u263E Off");
+            views.setTextColor(R.id.txt_btn_night, Color.parseColor("#A1A1AA"));
         }
 
         // Sleep / Power pill
@@ -245,25 +249,25 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
             views.setTextColor(R.id.txt_btn_sleep, Color.parseColor("#D4D4D8"));
         }
 
-        // Mode & Brightness docks (active glows with live Contrast RGB)
-        Bitmap activeDockPill = renderPillBitmap(104, 38, contrastCol, true, null);
+        // Mode & Brightness docks follow the LIVE active accent color (Contrast / Album / Purple / Green)
+        Bitmap activeDockPill = renderPillBitmap(104, 38, accentCol, true, null);
         setDockPill(views, R.id.bg_mode_default, R.id.txt_mode_default,
-                snap.online && "default".equals(snap.displayMode), activeDockPill, contrastText);
+                snap.online && "default".equals(snap.displayMode), activeDockPill, accentText);
         setDockPill(views, R.id.bg_mode_lyrics, R.id.txt_mode_lyrics,
-                snap.online && "lyrics".equals(snap.displayMode), activeDockPill, contrastText);
+                snap.online && "lyrics".equals(snap.displayMode), activeDockPill, accentText);
         setDockPill(views, R.id.bg_mode_cd, R.id.txt_mode_cd,
-                snap.online && "cd".equals(snap.displayMode), activeDockPill, contrastText);
+                snap.online && "cd".equals(snap.displayMode), activeDockPill, accentText);
         setDockPill(views, R.id.bg_mode_clock, R.id.txt_mode_clock,
-                snap.online && "clock".equals(snap.displayMode), activeDockPill, contrastText);
+                snap.online && "clock".equals(snap.displayMode), activeDockPill, accentText);
 
         setDockPill(views, R.id.bg_b_20, R.id.txt_b_20,
-                snap.online && !snap.sleeping && snap.brightness == 20, activeDockPill, contrastText);
+                snap.online && !snap.sleeping && snap.brightness == 20, activeDockPill, accentText);
         setDockPill(views, R.id.bg_b_40, R.id.txt_b_40,
-                snap.online && !snap.sleeping && snap.brightness == 40, activeDockPill, contrastText);
+                snap.online && !snap.sleeping && snap.brightness == 40, activeDockPill, accentText);
         setDockPill(views, R.id.bg_b_65, R.id.txt_b_65,
-                snap.online && !snap.sleeping && snap.brightness == 65, activeDockPill, contrastText);
+                snap.online && !snap.sleeping && snap.brightness == 65, activeDockPill, accentText);
         setDockPill(views, R.id.bg_b_90, R.id.txt_b_90,
-                snap.online && !snap.sleeping && snap.brightness == 90, activeDockPill, contrastText);
+                snap.online && !snap.sleeping && snap.brightness == 90, activeDockPill, accentText);
 
         // Accent swatch chips with LIVE color indicator dots
         setSwatchPill(views, R.id.bg_a_contrast, R.id.txt_a_contrast,
@@ -307,11 +311,11 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         // Tall 4th row: Lyrics Style + Clock Weather toggle
         if (isTall) {
             setDockPill(views, R.id.bg_ly_karaoke, R.id.txt_ly_karaoke,
-                    snap.online && "karaoke".equals(snap.lyricsStyle), activeDockPill, contrastText);
+                    snap.online && "karaoke".equals(snap.lyricsStyle), activeDockPill, accentText);
             setDockPill(views, R.id.bg_ly_scroll, R.id.txt_ly_scroll,
-                    snap.online && "scroll".equals(snap.lyricsStyle), activeDockPill, contrastText);
+                    snap.online && "scroll".equals(snap.lyricsStyle), activeDockPill, accentText);
             setDockPill(views, R.id.bg_ly_pop, R.id.txt_ly_pop,
-                    snap.online && "pop".equals(snap.lyricsStyle), activeDockPill, contrastText);
+                    snap.online && "pop".equals(snap.lyricsStyle), activeDockPill, accentText);
 
             if (snap.online && snap.clockWeatherEnabled) {
                 views.setImageViewBitmap(R.id.bg_wx_toggle, renderPillBitmap(104, 38, WEATHER_SKY_RGB, true, null));

@@ -340,6 +340,17 @@ def test_extract_contrast_accent_color_against_blue():
     assert max(r, g, b) >= 190, "must be vivid and bright"
 
 
+def test_extract_contrast_accent_color_against_bright_orange():
+    """Bright orange art (e.g. TLOP / 30 Hours) yields luminous aqua/sky-blue, never dark blue."""
+    from PIL import Image
+    orange_art = Image.new("RGB", (64, 64), (245, 138, 86))
+    r, g, b = sm.extract_contrast_accent_color(orange_art, None)
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    assert max(g, b) > r, "orange cover should yield a cool complementary hue"
+    assert max(r, g, b) >= 200, "contrast color must be bright and luminous"
+    assert luma >= 135.0, f"contrast color ({r},{g},{b}) too dark (luma={luma:.1f})"
+
+
 def test_extract_contrast_accent_color_handles_monochrome():
     """Dark monochrome yields bright cyan, light yields cobalt."""
     from PIL import Image
