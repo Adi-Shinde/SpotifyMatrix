@@ -679,6 +679,19 @@ def test_draw_scrolling_text_crisp():
     assert any(v > 0 for v in out.tobytes())
 
 
+def test_edge_fade_mask_wider_ease_in_and_symmetric():
+    sm._edge_fade_mask.cache_clear()
+    mask = sm._edge_fade_mask(64, 16)
+    row = [mask.getpixel((x, 0)) for x in range(64)]
+    assert row[0] == 0 and row[-1] == 0
+    # 10 px fade on each edge of a 64 px panel, untouched full center (44 px)
+    assert all(row[x] == 255 for x in range(10, 54))
+    assert row[:10] == list(reversed(row[54:]))
+    assert all(row[i] < row[i + 1] for i in range(10)), "edge fade must strictly increase inward"
+    # Ease-in curve stays visibly dim halfway across the fade band
+    assert row[5] < 110
+
+
 def test_clock_text_style_default_original_and_visual_diff():
     assert sm.SharedPlaybackState().crisp_clock_text is False
     sm._clock_face_cache.clear()

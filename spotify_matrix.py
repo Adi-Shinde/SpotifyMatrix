@@ -2814,10 +2814,10 @@ def _edge_fade_mask(size_x: int, height: int) -> Image.Image:
     Replaces a getpixel/putpixel loop that crossed the Python/C boundary about
     130 times a frame. Image.composite does the same work in one C call.
     """
-    fade_width = min(6, size_x // 10)
+    fade_width = min(10, max(1, size_x // 6))
     mask = Image.new("L", (size_x, 1), 255)
     for i in range(fade_width):
-        level = int(255 * i / fade_width) if fade_width else 255
+        level = int(255 * ((i / fade_width) ** 1.6)) if fade_width else 255
         mask.putpixel((i, 0), level)
         mask.putpixel((size_x - 1 - i, 0), level)
     return mask.resize((size_x, height), Image.Resampling.NEAREST)
@@ -4252,8 +4252,8 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
              oninput="document.getElementById('brightnessVal').textContent=this.value"
              onchange="setSetting('brightness', this.value)">
       <div class="preset-row">
-        <button class="preset-btn" data-bright="15" onclick="setBrightnessPreset(15)">15% Night</button>
-        <button class="preset-btn" data-bright="35" onclick="setBrightnessPreset(35)">35% Low</button>
+        <button class="preset-btn" data-bright="20" onclick="setBrightnessPreset(20)">20% Night</button>
+        <button class="preset-btn" data-bright="40" onclick="setBrightnessPreset(40)">40% Low</button>
         <button class="preset-btn" data-bright="65" onclick="setBrightnessPreset(65)">65% Med</button>
         <button class="preset-btn" data-bright="90" onclick="setBrightnessPreset(90)">90% High</button>
       </div>
@@ -4414,7 +4414,10 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <div class="footer" id="footerHost">SpotifyMatrix</div>
+  <div class="footer">
+    <div id="footerHost">SpotifyMatrix</div>
+    <div style="margin-top:6px;"><a href="/widget.apk" style="color:var(--accent);text-decoration:none;">Download Android Widget (.apk)</a></div>
+  </div>
 </div>
 
 <script>
@@ -4811,8 +4814,8 @@ function updateUI(s) {
     applyAdvVisibility(advOpen);   // restore whatever the user had chosen
   }
 
-  // Segmented lyrics style
-  document.querySelectorAll('.seg-btn').forEach(el => el.classList.remove('active'));
+  // Segmented lyrics style (only target style-* buttons so Clock & CD Text keeps its highlight)
+  document.querySelectorAll('[id^="style-"]').forEach(el => el.classList.remove('active'));
   const sBtn = document.getElementById('style-' + s.lyrics_style);
   if (sBtn) sBtn.classList.add('active');
 
@@ -4826,7 +4829,7 @@ function updateUI(s) {
     }
   }
   setSld('brightness', 'brightnessVal', s.brightness);
-  document.querySelectorAll('.preset-btn').forEach(btn => {
+  document.querySelectorAll('.preset-btn[data-bright]').forEach(btn => {
     btn.classList.toggle('active', Number(btn.dataset.bright) === Number(s.brightness));
   });
   setChk('nightDimEnabled', s.night_dim_enabled);
@@ -5501,6 +5504,7 @@ WIDGET_PAGE_HTML = """<!DOCTYPE html>
   .full-link { font-size: 11px; color: #a1a1aa; text-decoration: none; }
   .row-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.9px; color: #8b8b93; margin-bottom: 6px; display: flex; justify-content: space-between; }
   .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .grid5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
   .pill {
     background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: #e4e4e7;
     padding: 9px 4px; border-radius: 10px; font-size: 12px; font-weight: 600; cursor: pointer;
@@ -5537,10 +5541,11 @@ WIDGET_PAGE_HTML = """<!DOCTYPE html>
   </div>
   <div>
     <div class="row-label"><span>Brightness</span><span id="wBrightVal">65%</span></div>
-    <div class="grid4">
+    <div class="grid5">
       <button class="pill" id="wOff" onclick="hit('/sleep?set=toggle')">Off</button>
-      <button class="pill" data-b="15" onclick="hit('/brightness?set=15')">15%</button>
-      <button class="pill" data-b="50" onclick="hit('/brightness?set=50')">50%</button>
+      <button class="pill" data-b="20" onclick="hit('/brightness?set=20')">20%</button>
+      <button class="pill" data-b="40" onclick="hit('/brightness?set=40')">40%</button>
+      <button class="pill" data-b="65" onclick="hit('/brightness?set=65')">65%</button>
       <button class="pill" data-b="90" onclick="hit('/brightness?set=90')">90%</button>
     </div>
     <div class="bright-bar">
@@ -5551,14 +5556,11 @@ WIDGET_PAGE_HTML = """<!DOCTYPE html>
   </div>
   <div>
     <div class="row-label"><span>Accent Color</span><span id="wAccentName">contrast</span></div>
-    <div class="dots">
-      <button class="chip" data-a="contrast" onclick="hit('/accent?set=contrast')">Contrast</button>
-      <button class="chip" data-a="auto" onclick="hit('/accent?set=auto')">Album Art</button>
-      <button class="dot" data-a="spotify" style="background:#1ed760" onclick="hit('/accent?set=spotify')" title="Spotify"></button>
-      <button class="dot" data-a="arctic" style="background:#00dcdc" onclick="hit('/accent?set=arctic')" title="Arctic"></button>
-      <button class="dot" data-a="gold" style="background:#f5b428" onclick="hit('/accent?set=gold')" title="Gold"></button>
-      <button class="dot" data-a="rose" style="background:#ff5a96" onclick="hit('/accent?set=rose')" title="Rose"></button>
-      <button class="dot" data-a="neon" style="background:#b43cff" onclick="hit('/accent?set=neon')" title="Neon"></button>
+    <div class="grid4">
+      <button class="pill" data-a="contrast" onclick="hit('/accent?set=contrast')">Contrast</button>
+      <button class="pill" data-a="auto" onclick="hit('/accent?set=auto')">Album</button>
+      <button class="pill" data-a="neon" style="border-color:rgba(180,60,255,0.45)" onclick="hit('/accent?set=neon')">Purple</button>
+      <button class="pill" data-a="spotify" style="border-color:rgba(30,215,96,0.45)" onclick="hit('/accent?set=spotify')">Green</button>
     </div>
   </div>
 </div>
@@ -5684,6 +5686,19 @@ def start_control_server(
 
             if parsed.path == "/" or parsed.path == "":
                 self._send_html(CONTROL_PANEL_HTML)
+            elif parsed.path == "/widget.apk":
+                apk_path = Path(__file__).resolve().parent / "android_widget" / "SpotifyMatrixWidget.apk"
+                if not apk_path.is_file():
+                    self._send_json({"error": "Android widget APK not available"}, 404)
+                    return
+                payload = apk_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.android.package-archive")
+                self.send_header("Content-Disposition", 'attachment; filename="SpotifyMatrixWidget.apk"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
             elif parsed.path == "/widget":
                 self._send_html(WIDGET_PAGE_HTML)
             elif parsed.path == "/logs":
@@ -5697,7 +5712,20 @@ def start_control_server(
                         "effective_mode": outer_state.effective_mode,
                         "brightness": outer_state.brightness,
                         "effective_brightness": effective_target_brightness(outer_state),
+                        "night_dim_active": (
+                            outer_state.night_dim_enabled
+                            and is_in_time_window(
+                                datetime.datetime.now().hour * 60 + datetime.datetime.now().minute,
+                                outer_state.night_dim_start,
+                                outer_state.night_dim_end,
+                            )
+                        ),
                         "sleeping": outer_state.sleeping,
+                        "is_playing": outer_state.is_playing,
+                        "lyrics_style": outer_state.lyrics_style,
+                        "clock_weather_enabled": outer_state.clock_weather_enabled,
+                        "weather_temp": outer_state.weather_temp,
+                        "clock_weather_unit": outer_state.clock_weather_unit,
                         "accent_name": outer_state.accent_name,
                         "accent_rgb": list(outer_state.accent_color),
                         "contrast_accent_rgb": list(outer_state.contrast_accent_color),

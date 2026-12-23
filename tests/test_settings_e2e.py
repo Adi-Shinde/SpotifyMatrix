@@ -336,7 +336,11 @@ def test_pwa_assets_and_widget_endpoints(panel):
     # Find the live base URL via request's closure port isn't exposed, so hit via panel fixture's helper.
     st_code, w_data = request("/api/widget")
     assert st_code == 200
-    assert {"display_mode", "brightness", "sleeping", "accent_name"} <= set(w_data.keys())
+    assert {
+        "display_mode", "brightness", "sleeping", "accent_name",
+        "is_playing", "night_dim_active", "clock_weather_enabled",
+        "weather_temp", "clock_weather_unit", "lyrics_style",
+    } <= set(w_data.keys())
 
     # GET /brightness?set= and ?step=
     assert request("/brightness?set=30")[1]["brightness"] == 30
@@ -378,8 +382,25 @@ def test_icon_png_and_widget_html(tmp_path):
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/widget", timeout=5) as r:
             html = r.read().decode("utf-8")
             assert r.status == 200 and "Display Mode" in html and "Brightness" in html and "Accent Color" in html
+            for b in ("20%", "40%", "65%", "90%"):
+                assert b in html, f"missing brightness preset {b} in /widget"
+            for a in ("contrast", "auto", "neon", "spotify"):
+                assert f"/accent?set={a}" in html, f"missing accent preset {a} in /widget"
             # Ensure NO playback controls on the widget page.
             assert "/api/playback" not in html
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+            main_html = r.read().decode("utf-8")
+            for b in ('data-bright="20"', 'data-bright="40"', 'data-bright="65"', 'data-bright="90"'):
+                assert b in main_html, f"missing {b} in main panel"
+            assert "/widget.apk" in main_html
+        # Test /widget.apk if the built APK is present in the repo.
+        apk_file = Path(sm.__file__).resolve().parent / "android_widget" / "SpotifyMatrixWidget.apk"
+        if apk_file.is_file():
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/widget.apk", timeout=5) as r:
+                apk_bytes = r.read()
+                assert r.status == 200
+                assert r.headers.get("Content-Type") == "application/vnd.android.package-archive"
+                assert apk_bytes.startswith(b"PK") and len(apk_bytes) == apk_file.stat().st_size
     finally:
         server.shutdown()
         server.server_close()
