@@ -28,7 +28,8 @@ This README serves as a brief summary. For full instructions on setup, installat
 - **🎨 Accent Color Themes** — Automatically defaults to **Contrast** (picks a high-contrast complementary color from the active album art, episode cover, or Custom Slate image), plus 7 curated presets, a custom picker, or **Album Art** match.
 - **🌙 Quick Brightness & Night Dimming** — One-tap brightness presets (`15%`, `35%`, `65%`, `90%`), smooth brightness easing, no-flash boot brightness, and an optional overnight **Night Dimming** schedule.
 - **🔒 Optional Web PIN & Public-Wi-Fi Access** — Set `WEB_PIN` (or `--web-pin`) to lock the dashboard, and use **Tailscale Serve** (`https://matrixspot.<tailnet>.ts.net`) to control the Pi from your phone/laptop even on public/campus Wi-Fi that blocks local LAN access.
-- **🕐 Clock Mode** — A crisp digital clock with date, day, and a sweeping seconds indicator.
+- **🕐 Clock Mode** — Crisp pixel-snapped 12-hour digital clock with date, day, discrete 1-second snapping dot, and optional toggleable **Weather** readout (Open-Meteo, no API key) shifted gently to keep the same full clock radius.
+- **📱 Home-Screen App (PWA) & Widget View** — Install directly to your phone's home screen (**Add to Home Screen**), open `/widget` for a minimal one-screen control card (**Display Mode**, **Brightness/Off**, **Accent Color**), or hit `/brightness?set=`, `/sleep?set=toggle`, `/mode?set=`, `/accent?set=` from iOS Shortcuts / Android HTTP Request Shortcuts widgets.
 - **🖼️ Custom Slate Canvas** — A built-in WYSIWYG editor on the web panel to upload images/GIFs, overlay text, and cast it instantly to the matrix.
 - **📺 Live Preview** — See exactly what the LED panel is showing, in the web UI, without standing over the device.
 - **⏯️ Playback Control** — Play, pause and skip from the panel (needs one re-authorization to grant the scope).

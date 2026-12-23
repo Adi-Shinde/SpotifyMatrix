@@ -213,6 +213,15 @@ class SharedPlaybackState:
     accent_name: str = "contrast"
     # Contrast color derived from artwork or custom slate media
     contrast_accent_color: tuple[int, int, int] = (0, 220, 220)
+    # Album's own vivid accent color (non-persisted; used for dual-tone karaoke)
+    album_accent_color: tuple[int, int, int] = (120, 120, 120)
+    # Optional weather readout on clock face (OFF by default)
+    clock_weather_enabled: bool = False
+    clock_weather_city: str = ""
+    clock_weather_unit: str = "F"
+    weather_temp: int | None = None
+    weather_code: int | None = None
+    weather_city_resolved: str = ""
     # Optional scheduled night dimming (local time)
     night_dim_enabled: bool = False
     night_dim_start: str = "22:00"
@@ -273,6 +282,9 @@ class SharedPlaybackState:
 PERSISTED_FIELDS: tuple[str, ...] = (
     "display_mode",
     "idle_mode",
+    "clock_weather_enabled",
+    "clock_weather_city",
+    "clock_weather_unit",
     "lyrics_style",
     "smart_scroll",
     "scroll_font_size",
@@ -310,6 +322,7 @@ SETTINGS_VERSION = 1
 PERSISTING_ENDPOINTS: frozenset[str] = frozenset({
     "/api/mode",
     "/api/idle-mode",
+    "/api/clock-weather",
     "/api/brightness",
     "/api/night-dim",
     "/api/spin-speed",
@@ -330,6 +343,9 @@ PERSISTING_ENDPOINTS: frozenset[str] = frozenset({
     "/api/custom-media",
     "/api/panel-preferences",
     "/api/save-settings",
+    "/brightness",
+    "/sleep",
+    "/accent",
 })
 
 _settings_write_lock = threading.Lock()
@@ -377,14 +393,191 @@ def _apply_media_accent(
     image: Image.Image | None,
     art_key: str | None = None,
 ) -> None:
-    """Refresh contrast/auto accent colors from the currently active image."""
+    """Refresh contrast/auto/album accent colors from the currently active image."""
     if image is None:
         return
     state.contrast_accent_color = extract_contrast_accent_color(image, art_key)
+    state.album_accent_color = extract_accent_color(image, art_key)
     if state.accent_name == "contrast":
         state.accent_color = state.contrast_accent_color
     elif state.accent_name == "auto":
-        state.accent_color = extract_accent_color(image, art_key)
+        state.accent_color = state.album_accent_color
+
+
+def _step_color(
+    current: tuple[float, float, float],
+    target: tuple[int, int, int],
+    delta: float,
+    duration: float = 0.6,
+) -> tuple[tuple[float, float, float], tuple[int, int, int]]:
+    """Smoothly ease an RGB triple toward target, snapping when settled."""
+    step = (255.0 / max(0.05, duration)) * max(0.0, delta)
+    nxt: list[float] = []
+    out: list[int] = []
+    for cur, tgt in zip(current, target):
+        gap = float(tgt) - cur
+        if abs(gap) <= max(0.6, step):
+            nxt.append(float(tgt))
+            out.append(int(tgt))
+        else:
+            val = cur + step if gap > 0 else cur - step
+            val = max(0.0, min(255.0, val))
+            nxt.append(val)
+            out.append(int(round(val)))
+    return (nxt[0], nxt[1], nxt[2]), (out[0], out[1], out[2])
+
+
+def _color_distance(a: tuple[int, int, int], b: tuple[int, int, int]) -> float:
+    return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+
+def compute_karaoke_palette(
+    accent_color: tuple[int, int, int],
+    album_color: tuple[int, int, int] | None,
+    accent_name: str,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """Return (unsung_color, next_line_color) for dual-tone karaoke lyrics.
+
+    In 'contrast' mode, tints unsung words with a dimmed version of the album's
+    own vivid color so sung words (high-contrast complement) pop crisply
+    against them. Falls back to neutral greys whenever the album color is too
+    close to the active accent or when not using 'contrast'.
+    """
+    if accent_name != "contrast" or album_color is None:
+        return LYRIC_UNSUNG_COLOR, LYRIC_NEXT_COLOR
+    peak = max(album_color)
+    if peak < 20 or _color_distance(accent_color, album_color) < 95.0:
+        return LYRIC_UNSUNG_COLOR, LYRIC_NEXT_COLOR
+    # Blend slightly toward neutral grey and enforce minimum perceptual luminance
+    # so low-luma hues (especially pure blue & deep red) remain crisp on black LEDs.
+    def _lift_tint(col: tuple[int, int, int], target_peak: float, neutral: float, min_luma: float) -> tuple[int, int, int]:
+        pk = max(1, max(col))
+        base = [c * (target_peak / pk) for c in col]
+        blended = [b * 0.65 + neutral * 0.35 for b in base]
+        luma = 0.299 * blended[0] + 0.587 * blended[1] + 0.114 * blended[2]
+        if luma < min_luma and luma > 0.1:
+            scale = min_luma / luma
+            blended = [min(210.0, c * scale) for c in blended]
+        return (
+            max(0, min(255, int(round(blended[0])))),
+            max(0, min(255, int(round(blended[1])))),
+            max(0, min(255, int(round(blended[2])))),
+        )
+
+    unsung = _lift_tint(album_color, 155.0, 115.0, 92.0)
+    nxt = _lift_tint(album_color, 82.0, 62.0, 52.0)
+    return unsung, nxt
+
+
+WEATHER_POLL_SECONDS = 1200.0  # 20 min
+
+
+def fetch_weather(city: str = "", unit: str = "F") -> tuple[int, int, str] | None:
+    """Fetch (temp_int, wmo_code, resolved_city) from Open-Meteo (free, no key)."""
+    temp_unit = "celsius" if unit == "C" else "fahrenheit"
+    lat: float | None = None
+    lon: float | None = None
+    resolved_city = city.strip()
+
+    try:
+        if resolved_city:
+            geo_url = (
+                "https://geocoding-api.open-meteo.com/v1/search?"
+                + urllib.parse.urlencode({"name": resolved_city, "count": 1, "format": "json"})
+            )
+            geo = http_request("GET", geo_url, headers={"User-Agent": LRCLIB_USER_AGENT}, timeout=8)
+            if geo.status == 200:
+                results = geo.json().get("results") or []
+                if results:
+                    lat = float(results[0]["latitude"])
+                    lon = float(results[0]["longitude"])
+                    resolved_city = str(results[0].get("name") or resolved_city)
+        else:
+            for url in ("https://ipwho.is/", "http://ip-api.com/json/?fields=status,lat,lon,city"):
+                try:
+                    resp = http_request("GET", url, headers={"User-Agent": LRCLIB_USER_AGENT}, timeout=6)
+                    if resp.status != 200:
+                        continue
+                    data = resp.json()
+                    if "latitude" in data and data.get("success", True):
+                        lat = float(data["latitude"])
+                        lon = float(data["longitude"])
+                        resolved_city = str(data.get("city") or "")
+                        break
+                    if data.get("status") == "success" and "lat" in data:
+                        lat = float(data["lat"])
+                        lon = float(data["lon"])
+                        resolved_city = str(data.get("city") or "")
+                        break
+                except Exception:
+                    continue
+
+        if lat is None or lon is None:
+            return None
+
+        wx_url = (
+            "https://api.open-meteo.com/v1/forecast?"
+            + urllib.parse.urlencode({
+                "latitude": f"{lat:.4f}",
+                "longitude": f"{lon:.4f}",
+                "current": "temperature_2m,weather_code",
+                "temperature_unit": temp_unit,
+            })
+        )
+        resp = http_request("GET", wx_url, headers={"User-Agent": LRCLIB_USER_AGENT}, timeout=8)
+        if resp.status != 200:
+            return None
+        current = resp.json().get("current") or {}
+        if "temperature_2m" not in current or "weather_code" not in current:
+            return None
+        return int(round(float(current["temperature_2m"]))), int(current["weather_code"]), resolved_city
+    except Exception as exc:
+        log(f"Weather: fetch failed: {exc}", verbose=True)
+        return None
+
+
+def poll_weather(
+    state: SharedPlaybackState,
+    state_lock: threading.Lock,
+    stop_event: threading.Event,
+    wake_event: threading.Event,
+) -> None:
+    """Background daemon that updates clock weather only when enabled."""
+    last_cfg: tuple[str, str] | None = None
+    last_fetch = 0.0
+    while not stop_event.is_set():
+        with state_lock:
+            enabled = state.clock_weather_enabled
+            city = state.clock_weather_city
+            unit = state.clock_weather_unit
+        if not enabled:
+            wake_event.wait(timeout=30.0)
+            wake_event.clear()
+            continue
+
+        cfg = (city, unit)
+        now = time.monotonic()
+        if cfg != last_cfg or last_fetch == 0.0 or (now - last_fetch) >= WEATHER_POLL_SECONDS:
+            result = fetch_weather(city, unit)
+            if result is not None:
+                temp, code, resolved = result
+                with state_lock:
+                    # Only apply if settings didn't change mid-flight.
+                    if state.clock_weather_enabled and (state.clock_weather_city, state.clock_weather_unit) == cfg:
+                        state.weather_temp = temp
+                        state.weather_code = code
+                        state.weather_city_resolved = resolved
+                last_cfg = cfg
+                last_fetch = time.monotonic()
+                log(f"Weather: {temp}°{unit} (WMO {code}) {resolved}".strip())
+            else:
+                # Retry in 2 minutes on transient failure.
+                wake_event.wait(timeout=120.0)
+                wake_event.clear()
+                continue
+
+        wake_event.wait(timeout=60.0)
+        wake_event.clear()
 
 
 def prepare_slate_media(value: Any) -> tuple[str, list[Image.Image], float]:
@@ -557,6 +750,15 @@ def apply_saved_settings(path: Path, state: SharedPlaybackState) -> bool:
         applied = True
     if data.get("idle_mode") in IDLE_MODES:
         state.idle_mode = data["idle_mode"]
+        applied = True
+    if isinstance(data.get("clock_weather_enabled"), bool):
+        state.clock_weather_enabled = data["clock_weather_enabled"]
+        applied = True
+    if isinstance(data.get("clock_weather_city"), str) and len(data["clock_weather_city"]) <= 80:
+        state.clock_weather_city = data["clock_weather_city"].strip()
+        applied = True
+    if data.get("clock_weather_unit") in ("F", "C"):
+        state.clock_weather_unit = data["clock_weather_unit"]
         applied = True
     if data.get("lyrics_style") in ("scroll", "pop", "karaoke"):
         state.lyrics_style = data["lyrics_style"]
@@ -1789,21 +1991,59 @@ def render_status(
 _clock_face_cache: dict[tuple, Image.Image] = {}
 
 
-def render_clock(size: int, is_connected: bool = True,
-                 accent_color: tuple[int, int, int] = SPOTIFY_GREEN) -> Image.Image:
-    """Clock frame. The static face is cached; only the second dot and the
-    connection pulse are drawn per frame.
+def _draw_weather_icon(
+    draw: ImageDraw.ImageDraw, x: int, y: int, code: int, accent: tuple[int, int, int]
+) -> None:
+    """Tiny 6x6 pixel weather icon — no Unicode emojis that render as tofu."""
+    if code in (0, 1):
+        # Clear / sunny
+        draw.rectangle((x + 2, y + 2, x + 4, y + 4), fill=(255, 210, 60))
+        for px, py in ((x + 3, y), (x + 3, y + 6), (x, y + 3), (x + 6, y + 3)):
+            draw.point((px, py), fill=(255, 190, 40))
+    elif code == 2:
+        # Partly cloudy
+        draw.rectangle((x + 3, y + 1, x + 5, y + 3), fill=(255, 210, 60))
+        draw.rectangle((x + 1, y + 3, x + 4, y + 5), fill=(195, 205, 215))
+        draw.point((x + 2, y + 2), fill=(195, 205, 215))
+    elif code in (51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82):
+        # Rain / drizzle
+        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(155, 175, 205))
+        draw.point((x + 2, y + 5), fill=(80, 170, 255))
+        draw.point((x + 4, y + 5), fill=(80, 170, 255))
+    elif code in (71, 73, 75, 77, 85, 86):
+        # Snow
+        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(190, 205, 225))
+        draw.point((x + 2, y + 5), fill=(235, 245, 255))
+        draw.point((x + 4, y + 5), fill=(235, 245, 255))
+    elif code in (95, 96, 99):
+        # Thunderstorm
+        draw.rectangle((x + 1, y + 1, x + 5, y + 3), fill=(130, 140, 165))
+        draw.line((x + 3, y + 4, x + 2, y + 6), fill=(255, 220, 70), width=1)
+        draw.point((x + 4, y + 5), fill=(255, 220, 70))
+    else:
+        # Cloudy / fog
+        draw.rectangle((x + 1, y + 2, x + 5, y + 4), fill=(170, 180, 195))
+        draw.rectangle((x + 2, y + 1, x + 4, y + 2), fill=(190, 200, 215))
 
-    The face (three text layouts, twelve tick marks, the bezel) changes once a
-    minute but was being rebuilt on every one of the ~20 frames per second.
+
+def render_clock(
+    size: int,
+    is_connected: bool = True,
+    accent_color: tuple[int, int, int] = SPOTIFY_GREEN,
+    *,
+    crisp: bool = True,
+    weather: tuple[int, int, str] | None = None,
+) -> Image.Image:
+    """Clock frame. The static face is cached; only the discrete 1s dot and
+    connection pulse are drawn per frame.
     """
     now = datetime.datetime.now()
-    face_key = (size, accent_color, now.hour, now.minute, now.day)
+    face_key = (size, accent_color, now.hour, now.minute, now.day, crisp, weather)
 
     face = _clock_face_cache.get(face_key)
     if face is None:
         _clock_face_cache.clear()
-        face = _render_clock_face(size, accent_color, now)
+        face = _render_clock_face(size, accent_color, now, crisp=crisp, weather=weather)
         _clock_face_cache[face_key] = face
 
     frame = face.copy()
@@ -1813,6 +2053,7 @@ def render_clock(size: int, is_connected: bool = True,
     cx = cy = size / 2.0
     outer_r = (size - margin * 2) / 2.0
 
+    # Discrete snapping 1-second dot (intentional so each second tick reads clearly).
     second_angle = (now.second / 60.0) * 360 - 90
     rad = math.radians(second_angle)
     dot_r = outer_r - 1
@@ -1840,7 +2081,12 @@ def render_clock(size: int, is_connected: bool = True,
 
 
 def _render_clock_face(
-    size: int, accent_color: tuple[int, int, int], now: datetime.datetime
+    size: int,
+    accent_color: tuple[int, int, int],
+    now: datetime.datetime,
+    *,
+    crisp: bool = True,
+    weather: tuple[int, int, str] | None = None,
 ) -> Image.Image:
     frame = Image.new("RGB", (size, size), (0, 0, 0))
     draw = ImageDraw.Draw(frame)
@@ -1860,20 +2106,52 @@ def _render_clock_face(
     time_h = time_bbox[3] - time_bbox[1]
     date_h = date_bbox[3] - date_bbox[1]
 
-    gap = 2
-    total_h = day_h + gap + time_h + gap + date_h
-    start_y = (size - total_h) // 2
+    if weather is not None:
+        # Keep the exact circle radius, tick marks, and font sizes; shift text
+        # gently upward so the compact weather row sits cleanly at the bottom.
+        gap = 2
+        total_h = day_h + gap + time_h + gap + date_h
+        start_y = max(7, (size - total_h - 10) // 2)
+    else:
+        gap = 2
+        total_h = day_h + gap + time_h + gap + date_h
+        start_y = (size - total_h) // 2
 
     day_x = (size - (day_bbox[2] - day_bbox[0])) // 2
-    draw.text((day_x, start_y - day_bbox[1]), day_str, fill=accent_color, font=small_font)
-
     time_y = start_y + day_h + gap
     time_x = (size - (time_bbox[2] - time_bbox[0])) // 2
-    draw.text((time_x, time_y - time_bbox[1]), time_str, fill=(255, 255, 255), font=time_font)
-
     date_y = time_y + time_h + gap
     date_x = (size - (date_bbox[2] - date_bbox[0])) // 2
-    draw.text((date_x, date_y - date_bbox[1]), date_str, fill=(180, 180, 180), font=small_font)
+
+    draw_text_batch(frame, [((day_x, start_y - day_bbox[1]), day_str)], small_font, accent_color, crisp=crisp)
+    draw_text_batch(frame, [((time_x, time_y - time_bbox[1]), time_str)], time_font, (255, 255, 255), crisp=crisp)
+    draw_text_batch(frame, [((date_x, date_y - date_bbox[1]), date_str)], small_font, (180, 180, 180), crisp=crisp)
+
+    if weather is not None:
+        temp_val, wmo_code, _unit = weather
+        # Use small_font (same clean 8px font as DAY/DATE) and draw a crisp
+        # 3x3 pixel degree ring instead of Unicode '°' (which smears at small sizes).
+        temp_str = f"{temp_val}"
+        tbbox = draw.textbbox((0, 0), temp_str, font=small_font)
+        tw = tbbox[2] - tbbox[0]
+        th = tbbox[3] - tbbox[1]
+        icon_w = 7
+        icon_gap = 3
+        deg_w = 4  # 1px gap + 3px ring
+        row_w = icon_w + icon_gap + tw + deg_w
+        row_x = (size - row_w) // 2
+        wx_y = min(size - max(th, 7) - 6, date_y + date_h + 3)
+        _draw_weather_icon(draw, row_x, wx_y + max(0, (th - 6) // 2), wmo_code, accent_color)
+        tx = row_x + icon_w + icon_gap
+        draw_text_batch(
+            frame,
+            [((tx, wx_y - tbbox[1]), temp_str)],
+            small_font, (220, 220, 220), crisp=crisp,
+        )
+        # Crisp hollow 3x3 pixel degree ring
+        dx = tx + tw + 1
+        dy = wx_y
+        draw.rectangle((dx, dy, dx + 2, dy + 2), outline=(220, 220, 220))
 
     margin = 1
     draw.ellipse((margin, margin, size - margin - 1, size - margin - 1), outline=(50, 50, 70), width=1)
@@ -1996,6 +2274,9 @@ class IdleScreen:
         accent: tuple[int, int, int],
         delta: float,
         now: float,
+        *,
+        crisp: bool = True,
+        weather: tuple[int, int, str] | None = None,
     ) -> Image.Image:
         if mode == "cycle":
             if self._cycle_started == 0.0:
@@ -2018,7 +2299,7 @@ class IdleScreen:
         else:
             # "clock" and anything unrecognised fall back to the original face,
             # which already draws its own connection pulse.
-            return render_clock(size, is_connected, accent)
+            return render_clock(size, is_connected, accent, crisp=crisp, weather=weather)
 
         if not is_connected:
             # The clock signals this with a pulsing red dot; the animations get
@@ -2280,6 +2561,7 @@ def draw_scrolling_text(
     text_color: tuple[int, int, int] = (255, 255, 255),
     bg_color: tuple[int, int, int] = (0, 0, 0),
     font_size: int = 9,
+    crisp: bool = True,
 ) -> Image.Image:
     if not text.strip():
         return image
@@ -2318,10 +2600,12 @@ def draw_scrolling_text(
     offset_x = -int(scroll_x % unit_w)
     cur_x = offset_x
 
+    items: list[tuple[tuple[int, int], str]] = []
     while cur_x < size_x:
         if cur_x + unit_w > 0:
-            draw.text((cur_x, y_pos), full_unit, fill=text_color, font=font)
+            items.append(((cur_x, y_pos), full_unit))
         cur_x += unit_w
+    draw_text_batch(image, items, font, text_color, crisp=crisp)
 
     _apply_edge_fade(image, banner_y0, banner_y1)
     return image
@@ -2454,6 +2738,7 @@ def create_full_frame(
             frame, text=display_text, scroll_x=scroll_x,
             position=args.text_position, banner_height=banner_h,
             font_size=args.text_font_size,
+            crisp=not getattr(args, "no_crisp_text", False),
         )
 
     return frame
@@ -3000,6 +3285,8 @@ def _render_karaoke(
     max_font: int,
     accent_color: tuple[int, int, int],
     crisp: bool,
+    unsung_color: tuple[int, int, int] | None = None,
+    next_color: tuple[int, int, int] | None = None,
 ) -> None:
     """Karaoke layout: the whole line, wrapped, with words lit as they are sung.
 
@@ -3072,7 +3359,7 @@ def _render_karaoke(
             word_index += 1
         y += line_height
 
-    draw_text_batch(frame, unsung, font, LYRIC_UNSUNG_COLOR, crisp)
+    draw_text_batch(frame, unsung, font, unsung_color or LYRIC_UNSUNG_COLOR, crisp)
     draw_text_batch(frame, sung, font, accent_color, crisp)
 
     if next_rows:
@@ -3083,7 +3370,7 @@ def _render_karaoke(
             row_width = draw.textlength(row_text, font=next_font)
             preview.append((((size - int(row_width)) // 2, y), row_text))
             y += max(6, font_size - 1) + 3
-        draw_text_batch(frame, preview, next_font, LYRIC_NEXT_COLOR, crisp)
+        draw_text_batch(frame, preview, next_font, next_color or LYRIC_NEXT_COLOR, crisp)
 
 
 def _draw_countdown(
@@ -3130,6 +3417,8 @@ def render_lyrics(
     lyrics_words: list[list[tuple[str, int]]] | None = None,
     crisp: bool = True,
     progress_offset_ms: float = 0.0,
+    unsung_color: tuple[int, int, int] | None = None,
+    next_color: tuple[int, int, int] | None = None,
 ) -> Image.Image:
     """Render lyrics with smooth scrolling or 3-line pop, with optional smart scroll.
 
@@ -3231,6 +3520,7 @@ def render_lyrics(
             _render_karaoke(
                 frame, draw, size, lyrics, lyrics_words or [], idx,
                 display_progress, duration_ms, font_size, accent_color, crisp,
+                unsung_color=unsung_color, next_color=next_color,
             )
         elif style == "scroll":
             # Smooth vertical scroll animation
@@ -3361,6 +3651,13 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0a0a0a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Matrix">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="icon" type="image/png" href="/icon.png">
 <title>SpotifyMatrix Control</title>
 <style>
   /* No web-font import: this panel is a LAN appliance UI and must render
@@ -3696,6 +3993,22 @@ CONTROL_PANEL_HTML = """<!DOCTYPE html>
       <option value="fire">Fireplace</option>
       <option value="cycle">Cycle through all</option>
     </select>
+    <div class="night-dim-box">
+      <div class="slider-label" style="align-items:center;">
+        <label class="toggle" style="margin:0;">
+          <input type="checkbox" id="clockWeatherEnabled" onchange="saveClockWeather()">
+          <span>&#9925; Show Weather on Clock</span>
+        </label>
+        <span class="now-label" id="clockWeatherBadge"></span>
+      </div>
+      <div class="msg-input-row" style="margin-top:8px;">
+        <input type="text" class="msg-input" id="clockWeatherCity" maxlength="80" placeholder="City (blank = auto)" onchange="saveClockWeather()">
+        <select id="clockWeatherUnit" class="select" style="width:74px;margin-top:0;" onchange="saveClockWeather()">
+          <option value="F">&deg;F</option>
+          <option value="C">&deg;C</option>
+        </select>
+      </div>
+    </div>
   </div>
 
   <!-- Main Settings (Brightness & Lyric Style) -->
@@ -4218,6 +4531,16 @@ function updateUI(s) {
     const el = document.getElementById(id);
     if (el && document.activeElement !== el) el.checked = !!val;
   }
+  setChk('clockWeatherEnabled', s.clock_weather_enabled);
+  const cwCity = document.getElementById('clockWeatherCity');
+  if (cwCity && document.activeElement !== cwCity && s.clock_weather_city !== undefined) cwCity.value = s.clock_weather_city;
+  const cwUnit = document.getElementById('clockWeatherUnit');
+  if (cwUnit && document.activeElement !== cwUnit && s.clock_weather_unit) cwUnit.value = s.clock_weather_unit;
+  const cwBadge = document.getElementById('clockWeatherBadge');
+  if (cwBadge) {
+    cwBadge.textContent = (s.clock_weather_enabled && s.weather_temp !== null && s.weather_temp !== undefined)
+      ? `${s.weather_temp}°${s.clock_weather_unit || 'F'}` : '';
+  }
   setChk('smartScroll', s.smart_scroll);
   setChk('progressRing', s.progress_ring);
   setChk('artPan', s.art_pan);
@@ -4444,6 +4767,22 @@ async function setBrightnessPreset(val) {
   await setSetting('brightness', val);
 }
 
+async function saveClockWeather() {
+  const payload = {
+    enabled: document.getElementById('clockWeatherEnabled').checked,
+    city: document.getElementById('clockWeatherCity').value.trim(),
+    unit: document.getElementById('clockWeatherUnit').value
+  };
+  try {
+    await apiFetch('/api/clock-weather', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    setTimeout(fetchState, 150);
+  } catch(e) {}
+}
+
 async function saveNightDim() {
   const payload = {
     enabled: document.getElementById('nightDimEnabled').checked,
@@ -4651,11 +4990,13 @@ function updateLiveLyricsScroll() {
     const el = document.getElementById('line-'+i);
     if (!el) continue;
     if (i === activeIdx) {
-      el.style.color = 'var(--text)';
+      el.style.color = 'var(--accent)';
+      el.style.textShadow = '0 0 12px var(--accent-glow)';
       el.style.fontWeight = '600';
       el.style.fontSize = '16px';
     } else {
       el.style.color = 'var(--text-dim)';
+      el.style.textShadow = '';
       el.style.fontWeight = '400';
       el.style.fontSize = '14px';
     }
@@ -4878,6 +5219,158 @@ async function unlock(e) {
 
 
 # ═══════════════════════════════════════════════════════════════════
+#  WEB CONTROL PANEL — COMPACT WIDGET PAGE & PWA ASSETS
+# ═══════════════════════════════════════════════════════════════════
+
+WIDGET_PAGE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0a0a0a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Matrix">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="icon" type="image/png" href="/icon.png">
+<title>SpotifyMatrix Widget</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  :root { --accent: #00dcdc; --accent-dim: rgba(0,220,220,0.16); --border: rgba(255,255,255,0.1); }
+  body {
+    background: #09090b; color: #f4f4f5; padding: 14px;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  }
+  .widget {
+    max-width: 380px; margin: 0 auto; background: #141418;
+    border: 1px solid var(--border); border-radius: 20px; padding: 16px;
+    display: flex; flex-direction: column; gap: 14px;
+  }
+  .top { display: flex; justify-content: space-between; align-items: center; }
+  .brand { font-size: 13px; font-weight: 700; letter-spacing: 0.3px; }
+  .full-link { font-size: 11px; color: #a1a1aa; text-decoration: none; }
+  .row-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.9px; color: #8b8b93; margin-bottom: 6px; display: flex; justify-content: space-between; }
+  .grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .pill {
+    background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: #e4e4e7;
+    padding: 9px 4px; border-radius: 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .pill.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+  .bright-bar { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .bright-bar input { flex: 1; accent-color: var(--accent); }
+  .dots { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .dot {
+    width: 28px; height: 28px; border-radius: 50%; border: 2px solid transparent; cursor: pointer;
+  }
+  .dot.active { border-color: #fff; transform: scale(1.1); }
+  .chip {
+    background: rgba(255,255,255,0.06); border: 1px solid var(--border); color: #e4e4e7;
+    padding: 6px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .chip.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="widget">
+  <div class="top">
+    <span class="brand">SpotifyMatrix</span>
+    <a class="full-link" href="/">Full panel &rarr;</a>
+  </div>
+  <div>
+    <div class="row-label"><span>Display Mode</span><span id="wEff"></span></div>
+    <div class="grid4">
+      <button class="pill" data-mode="default" onclick="hit('/mode?set=default')">Original</button>
+      <button class="pill" data-mode="cd" onclick="hit('/mode?set=cd')">CD</button>
+      <button class="pill" data-mode="lyrics" onclick="hit('/mode?set=lyrics')">Lyrics</button>
+      <button class="pill" data-mode="clock" onclick="hit('/mode?set=clock')">Clock</button>
+    </div>
+  </div>
+  <div>
+    <div class="row-label"><span>Brightness</span><span id="wBrightVal">65%</span></div>
+    <div class="grid4">
+      <button class="pill" id="wOff" onclick="hit('/sleep?set=toggle')">Off</button>
+      <button class="pill" data-b="15" onclick="hit('/brightness?set=15')">15%</button>
+      <button class="pill" data-b="50" onclick="hit('/brightness?set=50')">50%</button>
+      <button class="pill" data-b="90" onclick="hit('/brightness?set=90')">90%</button>
+    </div>
+    <div class="bright-bar">
+      <input type="range" id="wSlider" min="1" max="100" value="65"
+             oninput="document.getElementById('wBrightVal').textContent=this.value+'%'"
+             onchange="hit('/brightness?set='+this.value)">
+    </div>
+  </div>
+  <div>
+    <div class="row-label"><span>Accent Color</span><span id="wAccentName">contrast</span></div>
+    <div class="dots">
+      <button class="chip" data-a="contrast" onclick="hit('/accent?set=contrast')">Contrast</button>
+      <button class="chip" data-a="auto" onclick="hit('/accent?set=auto')">Album Art</button>
+      <button class="dot" data-a="spotify" style="background:#1ed760" onclick="hit('/accent?set=spotify')" title="Spotify"></button>
+      <button class="dot" data-a="arctic" style="background:#00dcdc" onclick="hit('/accent?set=arctic')" title="Arctic"></button>
+      <button class="dot" data-a="gold" style="background:#f5b428" onclick="hit('/accent?set=gold')" title="Gold"></button>
+      <button class="dot" data-a="rose" style="background:#ff5a96" onclick="hit('/accent?set=rose')" title="Rose"></button>
+      <button class="dot" data-a="neon" style="background:#b43cff" onclick="hit('/accent?set=neon')" title="Neon"></button>
+    </div>
+  </div>
+</div>
+<script>
+async function sync() {
+  try {
+    const r = await fetch('/api/widget');
+    if (!r.ok) return;
+    const s = await r.json();
+    const [cr,cg,cb] = s.accent_rgb || [0,220,220];
+    document.documentElement.style.setProperty('--accent', `rgb(${cr},${cg},${cb})`);
+    document.documentElement.style.setProperty('--accent-dim', `rgba(${cr},${cg},${cb},0.16)`);
+    document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('active', b.dataset.mode === s.display_mode));
+    document.getElementById('wEff').textContent = s.effective_mode || '';
+    const off = document.getElementById('wOff');
+    off.textContent = s.sleeping ? 'Wake' : 'Off';
+    off.classList.toggle('active', !!s.sleeping);
+    document.querySelectorAll('[data-b]').forEach(b => b.classList.toggle('active', !s.sleeping && Number(b.dataset.b) === Number(s.brightness)));
+    const sl = document.getElementById('wSlider');
+    if (document.activeElement !== sl) { sl.value = s.brightness; document.getElementById('wBrightVal').textContent = s.effective_brightness + '%'; }
+    document.getElementById('wAccentName').textContent = s.accent_name || '';
+    document.querySelectorAll('[data-a]').forEach(b => b.classList.toggle('active', b.dataset.a === s.accent_name));
+  } catch(e) {}
+}
+async function hit(url) { try { await fetch(url); } finally { setTimeout(sync, 80); } }
+sync();
+setInterval(sync, 3000);
+</script>
+</body>
+</html>"""
+
+
+@functools.lru_cache(maxsize=1)
+def _build_app_icon_png() -> bytes:
+    """Crisp 192x192 PNG app icon for PWA Add to Home Screen."""
+    size = 192
+    img = Image.new("RGB", (size, size), (10, 10, 12))
+    draw = ImageDraw.Draw(img)
+    draw.ellipse((14, 14, size - 14, size - 14), fill=(18, 22, 26), outline=(0, 220, 220), width=10)
+    draw.arc((14, 14, size - 14, size - 14), start=-90, end=140, fill=(30, 215, 96), width=10)
+    # Minimal vinyl grooves + center hole
+    draw.ellipse((46, 46, size - 46, size - 46), outline=(55, 65, 75), width=3)
+    draw.ellipse((74, 74, size - 74, size - 74), fill=(0, 220, 220))
+    draw.ellipse((88, 88, size - 88, size - 88), fill=(10, 10, 12))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+PWA_MANIFEST_JSON = json.dumps({
+    "name": "SpotifyMatrix",
+    "short_name": "Matrix",
+    "start_url": "/",
+    "display": "standalone",
+    "background_color": "#0a0a0a",
+    "theme_color": "#0a0a0a",
+    "icons": [{"src": "/icon.png", "sizes": "192x192", "type": "image/png"}],
+})
+
+
+# ═══════════════════════════════════════════════════════════════════
 #  WEB CONTROL PANEL — SERVER
 # ═══════════════════════════════════════════════════════════════════
 
@@ -4888,6 +5381,7 @@ def start_control_server(
     display: MatrixDisplay | MockDisplay,
     args: argparse.Namespace,
     spotify: SpotifyClient | None = None,
+    weather_wake: threading.Event | None = None,
 ) -> HTTPServer | None:
     if port <= 0:
         return None
@@ -4917,8 +5411,23 @@ def start_control_server(
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
 
+            if parsed.path in ("/manifest.json", "/icon.png"):
+                if parsed.path == "/manifest.json":
+                    payload = PWA_MANIFEST_JSON.encode("utf-8")
+                    ctype = "application/manifest+json; charset=utf-8"
+                else:
+                    payload = _build_app_icon_png()
+                    ctype = "image/png"
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
             if not self._is_authenticated():
-                if parsed.path in ("/", "", "/logs"):
+                if parsed.path in ("/", "", "/logs", "/widget"):
                     self._send_html(PIN_PAGE_HTML)
                 else:
                     self._send_json({"error": "PIN required"}, 401)
@@ -4926,10 +5435,104 @@ def start_control_server(
 
             if parsed.path == "/" or parsed.path == "":
                 self._send_html(CONTROL_PANEL_HTML)
+            elif parsed.path == "/widget":
+                self._send_html(WIDGET_PAGE_HTML)
             elif parsed.path == "/logs":
                 self._send_html(LOGS_PAGE_HTML)
             elif parsed.path == "/api/state":
                 self._send_state()
+            elif parsed.path == "/api/widget":
+                with outer_lock:
+                    data = {
+                        "display_mode": outer_state.display_mode,
+                        "effective_mode": outer_state.effective_mode,
+                        "brightness": outer_state.brightness,
+                        "effective_brightness": effective_target_brightness(outer_state),
+                        "sleeping": outer_state.sleeping,
+                        "accent_name": outer_state.accent_name,
+                        "accent_rgb": list(outer_state.accent_color),
+                        "contrast_accent_rgb": list(outer_state.contrast_accent_color),
+                        "title": outer_state.title,
+                        "artist": outer_state.artist,
+                    }
+                self._send_json(data)
+            elif parsed.path == "/brightness":
+                params = urllib.parse.parse_qs(parsed.query)
+                if "step" in params:
+                    try:
+                        delta_b = int(params["step"][0])
+                    except (TypeError, ValueError):
+                        self._send_json({"error": "step must be an integer"}, 400)
+                        return
+                    with outer_lock:
+                        new_b = max(1, min(100, outer_state.brightness + delta_b))
+                        outer_state.brightness = new_b
+                    log(f"Brightness stepped to {new_b}")
+                    self._send_json({"ok": True, "brightness": new_b})
+                elif "set" in params:
+                    try:
+                        raw_b = int(params["set"][0])
+                    except (TypeError, ValueError):
+                        self._send_json({"error": "set must be an integer 1-100"}, 400)
+                        return
+                    new_b = max(1, min(100, raw_b))
+                    with outer_lock:
+                        outer_state.brightness = new_b
+                    log(f"Brightness set to {new_b} via URL")
+                    self._send_json({"ok": True, "brightness": new_b})
+                else:
+                    self._send_json({"error": "Use ?set=<1-100> or ?step=<delta>"}, 400)
+            elif parsed.path == "/sleep":
+                params = urllib.parse.parse_qs(parsed.query)
+                val_s = params.get("set", [""])[0].strip().lower()
+                with outer_lock:
+                    if val_s == "toggle":
+                        outer_state.sleeping = not outer_state.sleeping
+                    elif val_s in ("on", "true", "1"):
+                        outer_state.sleeping = True
+                    elif val_s in ("off", "false", "0"):
+                        outer_state.sleeping = False
+                    else:
+                        self._send_json({"error": "Use ?set=on|off|toggle"}, 400)
+                        return
+                    sleeping_now = outer_state.sleeping
+                log(f"Sleep set to {sleeping_now} via URL")
+                self._send_json({"ok": True, "sleeping": sleeping_now})
+            elif parsed.path == "/accent":
+                params = urllib.parse.parse_qs(parsed.query)
+                val = params.get("set", [""])[0].strip().lower()
+                with outer_lock:
+                    if val == "contrast":
+                        outer_state.accent_name = "contrast"
+                        active_img = (
+                            outer_state.custom_slate_frames[0]
+                            if outer_state.display_mode == "custom" and outer_state.custom_slate_frames
+                            else outer_state.image
+                        )
+                        active_key = None if outer_state.display_mode == "custom" else outer_state.art_key
+                        if active_img is not None:
+                            _apply_media_accent(outer_state, active_img, active_key)
+                        else:
+                            outer_state.accent_color = outer_state.contrast_accent_color
+                    elif val == "auto":
+                        outer_state.accent_name = "auto"
+                        active_img = (
+                            outer_state.custom_slate_frames[0]
+                            if outer_state.display_mode == "custom" and outer_state.custom_slate_frames
+                            else outer_state.image
+                        )
+                        active_key = None if outer_state.display_mode == "custom" else outer_state.art_key
+                        if active_img is not None:
+                            _apply_media_accent(outer_state, active_img, active_key)
+                    elif val in COLOR_THEMES:
+                        outer_state.accent_name = val
+                        outer_state.accent_color = COLOR_THEMES[val]
+                    else:
+                        valid = ", ".join([*COLOR_THEMES, "auto", "contrast"])
+                        self._send_json({"error": f"Invalid accent. Use: {valid}"}, 400)
+                        return
+                log(f"Accent set to '{val}' via URL")
+                self._send_json({"ok": True, "accent_name": val})
             elif parsed.path == "/api/slate-draft":
                 with outer_lock:
                     data = {"image_base64": outer_state.slate_draft_media}
@@ -5120,6 +5723,46 @@ def start_control_server(
                         {"error": f"Invalid idle mode. Use: {', '.join(IDLE_MODES)}"}, 400
                     )
 
+            elif parsed.path == "/api/clock-weather":
+                updates: dict[str, Any] = {}
+                if "enabled" in body:
+                    if not isinstance(body["enabled"], bool):
+                        self._send_json({"error": "enabled must be true or false"}, 400)
+                        return
+                    updates["clock_weather_enabled"] = body["enabled"]
+                if "city" in body:
+                    city = body["city"]
+                    if not isinstance(city, str) or len(city) > 80:
+                        self._send_json({"error": "city must be text (max 80 chars)"}, 400)
+                        return
+                    updates["clock_weather_city"] = city.strip()
+                if "unit" in body:
+                    unit = str(body["unit"]).upper()
+                    if unit not in ("F", "C"):
+                        self._send_json({"error": "unit must be F or C"}, 400)
+                        return
+                    updates["clock_weather_unit"] = unit
+                with outer_lock:
+                    clear_cache = (
+                        ("clock_weather_city" in updates and updates["clock_weather_city"] != outer_state.clock_weather_city)
+                        or ("clock_weather_unit" in updates and updates["clock_weather_unit"] != outer_state.clock_weather_unit)
+                    )
+                    for k, v in updates.items():
+                        setattr(outer_state, k, v)
+                    if clear_cache or not outer_state.clock_weather_enabled:
+                        outer_state.weather_temp = None
+                        outer_state.weather_code = None
+                    resp = {
+                        "ok": True,
+                        "enabled": outer_state.clock_weather_enabled,
+                        "city": outer_state.clock_weather_city,
+                        "unit": outer_state.clock_weather_unit,
+                    }
+                if weather_wake is not None:
+                    weather_wake.set()
+                log(f"Clock weather: enabled={resp['enabled']} city={resp['city']!r} unit={resp['unit']}")
+                self._send_json(resp)
+
             elif parsed.path == "/api/cd-duration":
                 val = self._num(body, 10.0, 2.0, 120.0, float)
                 if val is None:
@@ -5218,6 +5861,11 @@ def start_control_server(
                     outer_state.line_width = outer_state._default_line_width
                     outer_state.lyrics_lead_ms = 180
                     outer_state.idle_mode = "clock"
+                    outer_state.clock_weather_enabled = False
+                    outer_state.clock_weather_city = ""
+                    outer_state.clock_weather_unit = "F"
+                    outer_state.weather_temp = None
+                    outer_state.weather_code = None
                     outer_state.cd_duration = 10.0
                     outer_state.progress_ring = True
                     outer_state.art_pan = False
@@ -5497,6 +6145,12 @@ def start_control_server(
                     "contrast_accent_rgb": list(outer_state.contrast_accent_color),
                     "lyrics_lead_ms": outer_state.lyrics_lead_ms,
                     "idle_mode": outer_state.idle_mode,
+                    "clock_weather_enabled": outer_state.clock_weather_enabled,
+                    "clock_weather_city": outer_state.clock_weather_city,
+                    "clock_weather_unit": outer_state.clock_weather_unit,
+                    "weather_temp": outer_state.weather_temp,
+                    "weather_code": outer_state.weather_code,
+                    "weather_city_resolved": outer_state.weather_city_resolved,
                     "cd_duration": outer_state.cd_duration,
                     "progress_ring": outer_state.progress_ring,
                     "art_pan": outer_state.art_pan,
@@ -5936,9 +6590,11 @@ def run(args: argparse.Namespace) -> None:
 
     playback_lock = threading.Lock()
     stop_event = threading.Event()
+    weather_wake = threading.Event()
 
     control_server = start_control_server(
         args.web_port, playback_state, playback_lock, display, args, spotify,
+        weather_wake=weather_wake,
     )
 
     poll_thread = threading.Thread(
@@ -5948,8 +6604,21 @@ def run(args: argparse.Namespace) -> None:
     )
     poll_thread.start()
 
+    weather_thread = threading.Thread(
+        target=poll_weather,
+        args=(playback_state, playback_lock, stop_event, weather_wake),
+        daemon=True,
+    )
+    weather_thread.start()
+
     flash_until: float = 0.0
     flash_last_key: str | None = None
+    eased_accent_f: tuple[float, float, float] = tuple(float(c) for c in playback_state.accent_color)
+    eased_contrast_f: tuple[float, float, float] = tuple(float(c) for c in playback_state.contrast_accent_color)
+    eased_album_f: tuple[float, float, float] = tuple(float(c) for c in playback_state.album_accent_color)
+    draw_accent: tuple[int, int, int] = playback_state.accent_color
+    draw_contrast: tuple[int, int, int] = playback_state.contrast_accent_color
+    draw_album: tuple[int, int, int] = playback_state.album_accent_color
 
     def present(image: Image.Image) -> None:
         """Push a frame to the panel and keep it for the web preview.
@@ -5961,8 +6630,7 @@ def run(args: argparse.Namespace) -> None:
             remaining = flash_until - time.monotonic()
             if remaining > 0.0:
                 image = apply_track_flash(
-                    image, remaining / TRACK_FLASH_SECONDS,
-                    playback_state.accent_color,
+                    image, remaining / TRACK_FLASH_SECONDS, draw_accent,
                 )
         display.show(image)
         playback_state.last_frame = image
@@ -6027,7 +6695,18 @@ def run(args: argparse.Namespace) -> None:
                 is_instrumental = playback_state.is_instrumental
                 lyrics_lead_ms = playback_state.lyrics_lead_ms
                 accent_color = playback_state.accent_color
+                accent_name = playback_state.accent_name
                 contrast_accent_color = playback_state.contrast_accent_color
+                album_accent_color = playback_state.album_accent_color
+                clock_weather = (
+                    (playback_state.weather_temp, playback_state.weather_code, playback_state.clock_weather_unit)
+                    if (
+                        playback_state.clock_weather_enabled
+                        and playback_state.weather_temp is not None
+                        and playback_state.weather_code is not None
+                    )
+                    else None
+                )
                 # These were previously read outside the lock at the render call
                 # sites, inconsistently with every other field here.
                 lyrics_style = playback_state.lyrics_style
@@ -6052,6 +6731,13 @@ def run(args: argparse.Namespace) -> None:
             now = time.monotonic()
             delta = now - last_frame
             last_frame = now
+
+            # Smooth 0.6s crossfade on accent / contrast / album colors so track
+            # changes glide gracefully instead of snapping.
+            eased_accent_f, draw_accent = _step_color(eased_accent_f, accent_color, delta)
+            eased_contrast_f, draw_contrast = _step_color(eased_contrast_f, contrast_accent_color, delta)
+            eased_album_f, draw_album = _step_color(eased_album_f, album_accent_color, delta)
+            karaoke_unsung, karaoke_next = compute_karaoke_palette(draw_accent, draw_album, accent_name)
 
             # Live track position, extrapolated from the last poll so the ring
             # and bar advance smoothly instead of stepping once per poll.
@@ -6116,7 +6802,7 @@ def run(args: argparse.Namespace) -> None:
             # is still rendering fine from cached state.
             if status_message and not is_playing and display_mode != "custom":
                 frame = render_status(
-                    size, status_message, status_detail, accent_color,
+                    size, status_message, status_detail, draw_accent,
                     crisp=not args.no_crisp_text,
                 )
                 present(frame)
@@ -6147,7 +6833,8 @@ def run(args: argparse.Namespace) -> None:
                 with playback_lock:
                     playback_state.effective_mode = idle_mode
                 frame = idle_screen.render(
-                    size, idle_mode, is_connected, accent_color, delta, now,
+                    size, idle_mode, is_connected, draw_accent, delta, now,
+                    crisp=not args.no_crisp_text, weather=clock_weather,
                 )
                 present(frame)
                 if args.once:
@@ -6169,11 +6856,13 @@ def run(args: argparse.Namespace) -> None:
                     lyrics_style, smart_scroll, lyrics_font_size,
                     is_instrumental=is_instrumental,
                     lyrics_lead_ms=lyrics_lead_ms,
-                    accent_color=accent_color,
+                    accent_color=draw_accent,
                     track_key=current_art_key,
                     lyrics_words=current_lyrics_words,
                     crisp=not args.no_crisp_text,
                     progress_offset_ms=progress_offset_ms,
+                    unsung_color=karaoke_unsung,
+                    next_color=karaoke_next,
                 )
                 present(frame)
                 if args.once:
@@ -6188,16 +6877,17 @@ def run(args: argparse.Namespace) -> None:
                     playback_state.effective_mode = "art"
                 if current_art_image is None:
                     frame = idle_screen.render(
-                        size, idle_mode, is_connected, accent_color, delta, now,
+                        size, idle_mode, is_connected, draw_accent, delta, now,
+                        crisp=not args.no_crisp_text, weather=clock_weather,
                     )
                 else:
                     frame = render_full_art(
                         current_art_image, size, current_art_key,
                         progress=track_progress,
-                        accent_color=accent_color,
+                        accent_color=draw_accent,
                         pan=art_pan and is_playing,
                         pan_phase=now,
-                        progress_color=contrast_accent_color,
+                        progress_color=draw_contrast,
                         line_width=line_width,
                     )
                 present(frame)
@@ -6222,6 +6912,10 @@ def run(args: argparse.Namespace) -> None:
                 elif now - default_cd_start < cd_duration:
                     # Within the disc window of track start → CD
                     effective = "cd"
+                elif not current_lyrics and not is_instrumental:
+                    # No synced lyrics available (and not instrumental): stay on
+                    # spinning CD instead of a static "No Lyrics" screen.
+                    effective = "cd"
                 else:
                     # After it → lyrics
                     effective = "lyrics"
@@ -6233,7 +6927,8 @@ def run(args: argparse.Namespace) -> None:
 
                 if effective == "idle":
                     frame = idle_screen.render(
-                        size, idle_mode, is_connected, accent_color, delta, now,
+                        size, idle_mode, is_connected, draw_accent, delta, now,
+                        crisp=not args.no_crisp_text, weather=clock_weather,
                     )
                     present(frame)
                     if args.once:
@@ -6249,11 +6944,13 @@ def run(args: argparse.Namespace) -> None:
                         lyrics_style, smart_scroll, lyrics_font_size,
                         is_instrumental=is_instrumental,
                         lyrics_lead_ms=lyrics_lead_ms,
-                        accent_color=accent_color,
+                        accent_color=draw_accent,
                         track_key=current_art_key,
                         lyrics_words=current_lyrics_words,
                         crisp=not args.no_crisp_text,
                         progress_offset_ms=progress_offset_ms,
+                        unsung_color=karaoke_unsung,
+                        next_color=karaoke_next,
                     )
                     present(frame)
                     if args.once:
@@ -6348,14 +7045,15 @@ def run(args: argparse.Namespace) -> None:
 
             if is_idle_state:
                 new_frame = idle_screen.render(
-                    size, idle_mode, is_connected, accent_color, delta, now,
+                    size, idle_mode, is_connected, draw_accent, delta, now,
+                    crisp=not args.no_crisp_text, weather=clock_weather,
                 )
             else:
                 new_frame = create_full_frame(
                     current_art_image, angle, scroll_x, display_text,
                     size_x, size_y, args, art_key=current_art_key,
-                    progress=ring_progress, accent_color=accent_color,
-                    border_color=contrast_accent_color,
+                    progress=ring_progress, accent_color=draw_accent,
+                    border_color=draw_contrast,
                     line_width=line_width,
                 )
 
@@ -6372,7 +7070,10 @@ def run(args: argparse.Namespace) -> None:
                         # Re-rendering the live animation here would advance it
                         # twice per frame; a still clock face is the honest
                         # "what we were showing" for the blend.
-                        old_frame = render_clock(size, is_connected, accent_color)
+                        old_frame = render_clock(
+                            size, is_connected, draw_accent,
+                            crisp=not args.no_crisp_text, weather=clock_weather,
+                        )
                     else:
                         if is_playing and not is_idle_state:
                             old_angle = (old_angle - 360.0 * (runtime_rpm / 60.0) * delta) % 360.0
@@ -6380,8 +7081,8 @@ def run(args: argparse.Namespace) -> None:
                         old_frame = create_full_frame(
                             old_art_image, old_angle, old_scroll_x, old_display_text,
                             size_x, size_y, args, art_key=old_art_key,
-                            progress=ring_progress, accent_color=accent_color,
-                            border_color=contrast_accent_color,
+                            progress=ring_progress, accent_color=draw_accent,
+                            border_color=draw_contrast,
                             line_width=line_width,
                         )
                     frame = blend_frames(old_frame, new_frame, progress, mode=current_transition_mode)

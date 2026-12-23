@@ -294,3 +294,81 @@ def test_optional_web_pin_gating(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_clock_weather_validation_persistence_and_reset(panel):
+    request, path, _, _ = panel
+    assert request("/api/clock-weather", {"enabled": "yes"})[0] == 400
+    assert request("/api/clock-weather", {"unit": "K"})[0] == 400
+    assert request("/api/clock-weather", {"city": "x" * 100})[0] == 400
+
+    status, data = request("/api/clock-weather", {
+        "enabled": True, "city": "Toronto", "unit": "C",
+    })
+    assert status == 200 and data["saved"] is True
+    assert data["enabled"] is True and data["city"] == "Toronto" and data["unit"] == "C"
+
+    restored = sm.SharedPlaybackState()
+    assert sm.apply_saved_settings(path, restored)
+    assert restored.clock_weather_enabled is True
+    assert restored.clock_weather_city == "Toronto"
+    assert restored.clock_weather_unit == "C"
+
+    assert request("/api/reset", {})[1]["saved"] is True
+    st = request("/api/state")[1]
+    assert st["clock_weather_enabled"] is False
+    assert st["clock_weather_city"] == ""
+
+
+def test_pwa_assets_and_widget_endpoints(panel):
+    request, path, state, _ = panel
+    # Find the live base URL via request's closure port isn't exposed, so hit via panel fixture's helper.
+    st_code, w_data = request("/api/widget")
+    assert st_code == 200
+    assert {"display_mode", "brightness", "sleeping", "accent_name"} <= set(w_data.keys())
+
+    # GET /brightness?set= and ?step=
+    assert request("/brightness?set=30")[1]["brightness"] == 30
+    assert request("/brightness?step=-10")[1]["brightness"] == 20
+    assert request("/brightness?set=999")[1]["brightness"] == 100
+    assert request("/brightness?set=bad")[0] == 400
+    assert json.loads(path.read_text())["brightness"] == 100
+
+    # GET /sleep?set=
+    assert request("/sleep?set=on")[1]["sleeping"] is True
+    assert request("/sleep?set=toggle")[1]["sleeping"] is False
+    assert request("/sleep?set=nope")[0] == 400
+
+    # GET /accent?set=
+    assert request("/accent?set=gold")[1]["accent_name"] == "gold"
+    assert request("/accent?set=contrast")[1]["accent_name"] == "contrast"
+    assert request("/accent?set=invalid")[0] == 400
+
+    # PWA manifest & icon
+    manifest_status, manifest_body = request("/manifest.json")
+    assert manifest_status == 200 and manifest_body["display"] == "standalone"
+    assert manifest_body["name"] == "SpotifyMatrix"
+
+
+def test_icon_png_and_widget_html(tmp_path):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    args = sm.build_parser().parse_args(["--settings", str(tmp_path / "settings.json")])
+    class Display:
+        def set_brightness(self, value):
+            pass
+    server = sm.start_control_server(port, sm.SharedPlaybackState(), threading.Lock(), Display(), args)
+    assert server is not None
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/icon.png", timeout=5) as r:
+            body = r.read()
+            assert r.status == 200 and body.startswith(b"\x89PNG\r\n\x1a\n")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/widget", timeout=5) as r:
+            html = r.read().decode("utf-8")
+            assert r.status == 200 and "Display Mode" in html and "Brightness" in html and "Accent Color" in html
+            # Ensure NO playback controls on the widget page.
+            assert "/api/playback" not in html
+    finally:
+        server.shutdown()
+        server.server_close()

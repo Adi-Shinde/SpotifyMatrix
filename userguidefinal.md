@@ -756,6 +756,22 @@ applies at boot before the matrix lights up.
 **🔒 Optional Web PIN** — Set `WEB_PIN=<pin>` in `.env` (or pass `--web-pin`)
 to gate the web control panel behind a PIN unlock screen and cookie session.
 
+**🕐 Clock Weather (optional, OFF by default)** — Toggle **Show Weather on
+Clock** inside the **Idle Screen** card (optional city or blank for auto IP
+location, `°F`/`°C`). Keeps the exact same clock radius, tick marks, 12-hour
+format, crisp text, and discrete 1-second snapping dot — just shifts the text
+gently upward so a compact pixel icon + temperature sits at the bottom.
+
+**📱 Phone Home-Screen App (PWA) & Compact Widget (`/widget`)**
+- Open `https://matrixspot.tailec6ee7.ts.net/` on your phone and tap **Add to
+  Home Screen** (full-screen standalone app via `/manifest.json` + `/icon.png`).
+- Open `/widget` for a compact 1-screen control card (**Display Mode**,
+  **Brightness/Off**, **Accent Color** — no playback clutter).
+- For native phone home-screen buttons:
+  - **iPhone:** **Shortcuts** app → **Get Contents of URL** (`https://matrixspot.tailec6ee7.ts.net/brightness?set=15`, `/brightness?set=65`, `/sleep?set=toggle`, `/mode?set=default`, `/mode?set=lyrics`, `/accent?set=contrast`) → add a **Shortcuts Widget** to your Home Screen.
+  - **Android:** **HTTP Request Shortcuts** app pointing to the same URLs.
+  - For custom live widgets, pull `GET /api/widget` (returns mode, brightness, sleep, accent, and track info).
+
 **🌐 Accessing the Web Control Panel on Public / Campus Wi-Fi (Tailscale Serve)**
 
 Shared Wi-Fi networks often isolate devices, blocking `http://matrixspot.local:5000`.

@@ -598,3 +598,61 @@ def test_callback_server_rejects_missing_code_without_clobbering():
     finally:
         cb.server.shutdown()
         cb.server.server_close()
+
+
+# ── smooth accent crossfade ──────────────────────────────────────────
+
+def test_step_color_eases_and_snaps_to_target():
+    cur = (0.0, 0.0, 0.0)
+    target = (200, 100, 50)
+    nxt_f, nxt_i = sm._step_color(cur, target, delta=0.1, duration=0.6)
+    assert nxt_i[0] > 0 and nxt_i[0] < 200
+    assert nxt_i[1] > 0 and nxt_i[1] < 100
+    # After plenty of time it must snap exactly to target (no cache thrash).
+    for _ in range(15):
+        nxt_f, nxt_i = sm._step_color(nxt_f, target, delta=0.1, duration=0.6)
+    assert nxt_i == target
+    assert nxt_f == (200.0, 100.0, 50.0)
+
+
+# ── dual-tone karaoke palette ────────────────────────────────────────
+
+def test_compute_karaoke_palette_contrast_and_fallback():
+    # Contrast mode with distinct red cover yields warm rose unsung/next.
+    unsung, nxt = sm.compute_karaoke_palette((37, 249, 249), (255, 0, 0), "contrast")
+    assert unsung != sm.LYRIC_UNSUNG_COLOR
+    assert unsung[0] > unsung[2]
+    assert max(unsung) > max(nxt)
+
+    # Low-luminance pure blue must still meet minimum readability.
+    b_unsung, b_next = sm.compute_karaoke_palette((249, 221, 37), (0, 33, 255), "contrast")
+    assert (0.299 * b_unsung[0] + 0.587 * b_unsung[1] + 0.114 * b_unsung[2]) >= 90
+    assert (0.299 * b_next[0] + 0.587 * b_next[1] + 0.114 * b_next[2]) >= 50
+
+    # Non-contrast or too-close colors fall back safely to neutral greys.
+    assert sm.compute_karaoke_palette((255, 0, 0), (255, 0, 0), "auto") == (
+        sm.LYRIC_UNSUNG_COLOR, sm.LYRIC_NEXT_COLOR
+    )
+    assert sm.compute_karaoke_palette((255, 0, 0), (240, 10, 10), "contrast") == (
+        sm.LYRIC_UNSUNG_COLOR, sm.LYRIC_NEXT_COLOR
+    )
+
+
+# ── clock weather & crisp text ───────────────────────────────────────
+
+def test_render_clock_weather_invalidates_cache_and_stays_crisp():
+    sm._clock_face_cache.clear()
+    base = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=None)
+    with_wx = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(72, 0, "F"))
+    with_rain = sm.render_clock(64, True, (0, 220, 220), crisp=True, weather=(48, 61, "F"))
+    assert base.size == (64, 64)
+    assert base.tobytes() != with_wx.tobytes()
+    assert with_wx.tobytes() != with_rain.tobytes()
+
+
+def test_draw_scrolling_text_crisp():
+    from PIL import Image
+    frame = Image.new("RGB", (64, 16), (0, 0, 0))
+    out = sm.draw_scrolling_text(frame, "Hello World", 5.0, crisp=True)
+    assert out.size == (64, 16)
+    assert any(v > 0 for v in out.tobytes())
