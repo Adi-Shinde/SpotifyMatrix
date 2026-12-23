@@ -259,9 +259,10 @@ def test_optional_web_pin_gating(tmp_path):
             urllib.request.urlopen(f"{base}/api/state", timeout=5)
         assert exc.value.code == 401
 
-        # Unauthenticated HTML returns unlock page
+        # Unauthenticated HTML returns unlock page with Android bridge hook
         with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
-            assert b"Enter PIN" in resp.read()
+            body = resp.read()
+            assert b"Enter PIN" in body and b"MatrixAndroid" in body
 
         # Wrong PIN fails with 401
         bad_req = urllib.request.Request(
@@ -272,15 +273,17 @@ def test_optional_web_pin_gating(tmp_path):
             urllib.request.urlopen(bad_req, timeout=5)
         assert exc.value.code == 401
 
-        # Correct PIN returns Set-Cookie and unlocks API
+        # Correct PIN returns persistent 30-day Set-Cookie and unlocks API
         ok_req = urllib.request.Request(
             f"{base}/api/login", data=json.dumps({"pin": "4321"}).encode(),
             headers={"Content-Type": "application/json"}, method="POST",
         )
         with urllib.request.urlopen(ok_req, timeout=5) as resp:
             assert resp.status == 200
-            cookie = resp.headers.get("Set-Cookie", "").split(";", 1)[0]
+            full_cookie = resp.headers.get("Set-Cookie", "")
+            cookie = full_cookie.split(";", 1)[0]
         assert cookie.startswith("matrix_pin=")
+        assert "Max-Age=2592000" in full_cookie
 
         authed_req = urllib.request.Request(f"{base}/api/state", headers={"Cookie": cookie})
         with urllib.request.urlopen(authed_req, timeout=5) as resp:
@@ -289,6 +292,29 @@ def test_optional_web_pin_gating(tmp_path):
 
         # Header X-Matrix-Pin also works
         hdr_req = urllib.request.Request(f"{base}/api/state", headers={"X-Matrix-Pin": "4321"})
+        with urllib.request.urlopen(hdr_req, timeout=5) as resp:
+            assert resp.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_web_pin_reads_env_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("WEB_PIN", "9876")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    args = sm.build_parser().parse_args(["--settings", str(tmp_path / "settings.json"), "--web-pin", ""])
+    class Display:
+        def set_brightness(self, value):
+            pass
+    server = sm.start_control_server(port, sm.SharedPlaybackState(), threading.Lock(), Display(), args)
+    assert server is not None
+    try:
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5)
+        assert exc.value.code == 401
+        hdr_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/state", headers={"X-Matrix-Pin": "9876"})
         with urllib.request.urlopen(hdr_req, timeout=5) as resp:
             assert resp.status == 200
     finally:
@@ -350,6 +376,20 @@ def test_pwa_assets_and_widget_endpoints(panel):
     assert request("/night-dim?set=toggle")[1]["enabled"] is False
     assert request("/night-dim?set=off")[1]["enabled"] is False
     assert request("/night-dim?set=maybe")[0] == 400
+
+    # GET /lyrics-style?set=
+    assert request("/lyrics-style?set=karaoke")[1]["lyrics_style"] == "karaoke"
+    assert json.loads(path.read_text())["lyrics_style"] == "karaoke"
+    assert request("/lyrics-style?set=pop")[1]["lyrics_style"] == "pop"
+    assert request("/lyrics-style?set=scroll")[1]["lyrics_style"] == "scroll"
+    assert request("/lyrics-style?set=nope")[0] == 400
+
+    # GET /clock-weather-toggle?set=
+    assert request("/clock-weather-toggle?set=on")[1]["enabled"] is True
+    assert json.loads(path.read_text())["clock_weather_enabled"] is True
+    assert request("/clock-weather-toggle?set=toggle")[1]["enabled"] is False
+    assert request("/clock-weather-toggle?set=off")[1]["enabled"] is False
+    assert request("/clock-weather-toggle?set=invalid")[0] == 400
 
     # GET /brightness?set= and ?step=
     assert request("/brightness?set=30")[1]["brightness"] == 30

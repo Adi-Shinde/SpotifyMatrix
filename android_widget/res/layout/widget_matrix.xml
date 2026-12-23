@@ -4,7 +4,6 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent">
 
-    <!-- Layer 0: Dynamic Canvas-rendered blurred album cover + dual Album/Contrast glow & gradient border -->
     <ImageView
         android:id="@+id/bg_card"
         android:layout_width="match_parent"
@@ -13,17 +12,17 @@
         android:scaleType="fitXY"
         android:src="@drawable/widget_bg" />
 
-    <!-- Layer 1: Content -->
+    <!-- Compact 3x2 layout: full-size hero song row + 3 proportional weight=1 dock rows (zero clipping) -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
-        android:paddingLeft="12dp"
-        android:paddingRight="12dp"
-        android:paddingTop="11dp"
-        android:paddingBottom="11dp">
+        android:paddingLeft="9dp"
+        android:paddingRight="9dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp">
 
-        <!-- Hero Row: Album Art / Vinyl Emblem + Track/Clock Title + Night / Off / Refresh -->
+        <!-- Hero Row (kept full-size as requested) -->
         <LinearLayout
             android:id="@+id/hero_header"
             android:layout_width="match_parent"
@@ -33,9 +32,9 @@
 
             <ImageView
                 android:id="@+id/album_art"
-                android:layout_width="46dp"
-                android:layout_height="46dp"
-                android:layout_marginEnd="10dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_marginEnd="8dp"
                 android:contentDescription="Album Art"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_launcher" />
@@ -66,21 +65,20 @@
                     android:id="@+id/subtitle_text"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="1dp"
                     android:ellipsize="end"
                     android:maxLines="1"
                     android:shadowColor="#88000000"
                     android:shadowDx="0"
                     android:shadowDy="1"
                     android:shadowRadius="2"
-                    android:text="Tap to open control panel"
+                    android:text="Tap to open panel"
                     android:textColor="#D4D4D8"
                     android:textSize="10.5sp" />
 
                 <LinearLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
+                    android:layout_marginTop="1dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
@@ -98,31 +96,31 @@
                         android:layout_height="wrap_content"
                         android:ellipsize="end"
                         android:maxLines="1"
-                        android:text="Offline · check Tailscale"
+                        android:text="Connecting..."
                         android:textColor="#67E8F9"
                         android:textSize="9.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
             </LinearLayout>
 
-            <!-- Action chips: Night Dim | Off/Wake | Refresh -->
+            <!-- Compact action stack: Night + Refresh / Off -->
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="6dp"
+                android:layout_marginStart="5dp"
                 android:gravity="end|center_vertical"
                 android:orientation="vertical">
 
                 <LinearLayout
                     android:layout_width="wrap_content"
-                    android:layout_height="24dp"
+                    android:layout_height="21dp"
                     android:orientation="horizontal">
 
                     <FrameLayout
                         android:id="@+id/btn_night"
                         android:layout_width="wrap_content"
                         android:layout_height="match_parent"
-                        android:layout_marginEnd="4dp">
+                        android:layout_marginEnd="3dp">
 
                         <ImageView
                             android:id="@+id/bg_btn_night"
@@ -136,17 +134,17 @@
                             android:layout_width="wrap_content"
                             android:layout_height="match_parent"
                             android:gravity="center"
-                            android:paddingLeft="8dp"
-                            android:paddingRight="8dp"
+                            android:paddingLeft="6dp"
+                            android:paddingRight="6dp"
                             android:text="&#9790; Night"
                             android:textColor="#E4E4E7"
-                            android:textSize="9.5sp"
+                            android:textSize="9sp"
                             android:textStyle="bold" />
                     </FrameLayout>
 
                     <FrameLayout
                         android:id="@+id/btn_refresh"
-                        android:layout_width="24dp"
+                        android:layout_width="21dp"
                         android:layout_height="match_parent">
 
                         <ImageView
@@ -161,7 +159,7 @@
                             android:gravity="center"
                             android:text="&#8635;"
                             android:textColor="#E4E4E7"
-                            android:textSize="11.5sp"
+                            android:textSize="10.5sp"
                             android:textStyle="bold" />
                     </FrameLayout>
                 </LinearLayout>
@@ -169,8 +167,8 @@
                 <FrameLayout
                     android:id="@+id/btn_sleep"
                     android:layout_width="match_parent"
-                    android:layout_height="21dp"
-                    android:layout_marginTop="4dp">
+                    android:layout_height="19dp"
+                    android:layout_marginTop="3dp">
 
                     <ImageView
                         android:id="@+id/bg_btn_sleep"
@@ -184,336 +182,93 @@
                         android:layout_width="match_parent"
                         android:layout_height="match_parent"
                         android:gravity="center"
-                        android:text="Power Off"
+                        android:text="Off"
                         android:textColor="#E4E4E7"
-                        android:textSize="9sp"
+                        android:textSize="8.5sp"
                         android:textStyle="bold" />
                 </FrameLayout>
             </LinearLayout>
         </LinearLayout>
 
-        <!-- Frosted Dock 1: Display Modes -->
+        <!-- Row 1: Display Mode -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="34dp"
-            android:layout_marginTop="10dp"
+            android:layout_height="0dp"
+            android:layout_marginTop="5dp"
+            android:layout_weight="1"
             android:background="@drawable/dock_bg"
             android:orientation="horizontal"
-            android:padding="3dp">
+            android:padding="2dp">
 
-            <FrameLayout
-                android:id="@+id/btn_mode_default"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="3dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_mode_default"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_mode_default"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:text="Original"
-                    android:textColor="#D4D4D8"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_mode_default" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="2dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_mode_default" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_mode_default" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:maxLines="1" android:text="Original" android:textColor="#D4D4D8" android:textSize="9.5sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_mode_lyrics"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="3dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_mode_lyrics"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_mode_lyrics"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:text="Lyrics"
-                    android:textColor="#D4D4D8"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_mode_lyrics" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="2dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_mode_lyrics" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_mode_lyrics" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:maxLines="1" android:text="Lyrics" android:textColor="#D4D4D8" android:textSize="9.5sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_mode_cd"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="3dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_mode_cd"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_mode_cd"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:text="CD"
-                    android:textColor="#D4D4D8"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_mode_cd" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="2dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_mode_cd" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_mode_cd" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:maxLines="1" android:text="CD" android:textColor="#D4D4D8" android:textSize="9.5sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_mode_clock"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_mode_clock"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_mode_clock"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:text="Clock"
-                    android:textColor="#D4D4D8"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_mode_clock" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_mode_clock" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_mode_clock" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:maxLines="1" android:text="Clock" android:textColor="#D4D4D8" android:textSize="9.5sp" android:textStyle="bold" />
             </FrameLayout>
         </LinearLayout>
 
-        <!-- Frosted Dock 2: Brightness (20 / 40 / 65 / 90) -->
+        <!-- Row 2: Brightness (20 / 40 / 65 / 90) -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="34dp"
-            android:layout_marginTop="7dp"
+            android:layout_height="0dp"
+            android:layout_marginTop="4dp"
+            android:layout_weight="1"
             android:background="@drawable/dock_bg"
             android:orientation="horizontal"
-            android:padding="3dp">
+            android:padding="2dp">
 
-            <FrameLayout
-                android:id="@+id/btn_b_20"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="3dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_b_20"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_b_20"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:text="20%"
-                    android:textColor="#D4D4D8"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_b_20" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="2dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_b_20" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_b_20" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:text="20%" android:textColor="#D4D4D8" android:textSize="9.5sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_b_40"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="3dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_b_40"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_b_40"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:text="40%"
-                    android:textColor="#D4D4D8"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_b_40" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="2dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_b_40" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_b_40" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:text="40%" android:textColor="#D4D4D8" android:textSize="9.5sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_b_65"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="3dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_b_65"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_b_65"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:text="65%"
-                    android:textColor="#D4D4D8"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_b_65" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="2dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_b_65" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_b_65" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:text="65%" android:textColor="#D4D4D8" android:textSize="9.5sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_b_90"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_b_90"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_b_90"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:text="90%"
-                    android:textColor="#D4D4D8"
-                    android:textSize="10.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_b_90" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_b_90" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_b_90" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:text="90%" android:textColor="#D4D4D8" android:textSize="9.5sp" android:textStyle="bold" />
             </FrameLayout>
         </LinearLayout>
 
-        <!-- Row 3: Live Swatch Accent Chips (Contrast / Album / Purple / Green) -->
+        <!-- Row 3: Accent Color Swatches (Contrast / Album / Purple / Green) -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="32dp"
-            android:layout_marginTop="7dp"
+            android:layout_height="0dp"
+            android:layout_marginTop="4dp"
+            android:layout_weight="1"
             android:orientation="horizontal">
 
-            <FrameLayout
-                android:id="@+id/btn_a_contrast"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="5dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_a_contrast"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_a_contrast"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:paddingLeft="11dp"
-                    android:text="Contrast"
-                    android:textColor="#E4E4E7"
-                    android:textSize="9.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_a_contrast" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="3dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_a_contrast" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_a_contrast" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:maxLines="1" android:paddingLeft="11dp" android:text="Contrast" android:textColor="#E4E4E7" android:textSize="8.8sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_a_auto"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="5dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_a_auto"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_a_auto"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:paddingLeft="11dp"
-                    android:text="Album"
-                    android:textColor="#E4E4E7"
-                    android:textSize="9.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_a_auto" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="3dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_a_auto" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_a_auto" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:maxLines="1" android:paddingLeft="11dp" android:text="Album" android:textColor="#E4E4E7" android:textSize="8.8sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_a_neon"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="5dp"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_a_neon"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_a_neon"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:paddingLeft="11dp"
-                    android:text="Purple"
-                    android:textColor="#E9D5FF"
-                    android:textSize="9.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_a_neon" android:layout_width="0dp" android:layout_height="match_parent" android:layout_marginEnd="3dp" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_a_neon" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_a_neon" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:maxLines="1" android:paddingLeft="11dp" android:text="Purple" android:textColor="#E9D5FF" android:textSize="8.8sp" android:textStyle="bold" />
             </FrameLayout>
-
-            <FrameLayout
-                android:id="@+id/btn_a_spotify"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1">
-
-                <ImageView
-                    android:id="@+id/bg_a_spotify"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitXY" />
-
-                <TextView
-                    android:id="@+id/txt_a_spotify"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:gravity="center"
-                    android:maxLines="1"
-                    android:paddingLeft="11dp"
-                    android:text="Green"
-                    android:textColor="#BBF7D0"
-                    android:textSize="9.5sp"
-                    android:textStyle="bold" />
+            <FrameLayout android:id="@+id/btn_a_spotify" android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1">
+                <ImageView android:id="@+id/bg_a_spotify" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" />
+                <TextView android:id="@+id/txt_a_spotify" android:layout_width="match_parent" android:layout_height="match_parent" android:gravity="center" android:maxLines="1" android:paddingLeft="11dp" android:text="Green" android:textColor="#BBF7D0" android:textSize="8.8sp" android:textStyle="bold" />
             </FrameLayout>
         </LinearLayout>
     </LinearLayout>

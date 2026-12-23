@@ -20,6 +20,7 @@ import android.graphics.RadialGradient;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.os.Bundle;
 import android.widget.RemoteViews;
 
 import org.json.JSONArray;
@@ -40,7 +41,10 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
 
     public static final String PREFS_NAME = "spotifymatrix_widget";
     public static final String KEY_BASE_URL = "base_url";
+    public static final String KEY_WEB_PIN = "web_pin";
     public static final String DEFAULT_BASE_URL = "https://matrixspot.tailec6ee7.ts.net";
+
+    private static final int TALL_THRESHOLD_DP = 195;
 
     private static final int DEFAULT_CONTRAST_RGB = Color.rgb(0, 220, 220);
     private static final int DEFAULT_ALBUM_RGB = Color.rgb(30, 215, 96);
@@ -48,10 +52,10 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
     private static final int GREEN_RGB = Color.rgb(30, 215, 96);
     private static final int NIGHT_INDIGO_RGB = Color.rgb(129, 140, 248);
     private static final int SLEEP_RED_RGB = Color.rgb(248, 113, 113);
+    private static final int WEATHER_SKY_RGB = Color.rgb(56, 189, 248);
 
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
 
-    // Small in-memory album art cache so button taps stay instant without re-downloading.
     private static String cachedArtUrl = null;
     private static Bitmap cachedArtBitmap = null;
 
@@ -85,13 +89,43 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
                 .apply();
     }
 
+    public static String getWebPin(Context context) {
+        String pin = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(KEY_WEB_PIN, "");
+        return pin == null ? "" : pin.trim();
+    }
+
+    public static void saveWebPin(Context context, String rawPin) {
+        String clean = rawPin == null ? "" : rawPin.trim();
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_WEB_PIN, clean)
+                .apply();
+    }
+
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
         PendingResult result = goAsync();
         final Context appCtx = context.getApplicationContext();
         EXECUTOR.execute(() -> {
             try {
-                WidgetSnapshot snap = fetchSnapshot(getBaseUrl(appCtx));
+                WidgetSnapshot snap = fetchSnapshot(appCtx);
+                updateAllWidgets(appCtx, snap);
+            } finally {
+                result.finish();
+            }
+        });
+    }
+
+    @Override
+    public void onAppWidgetOptionsChanged(
+            Context context, AppWidgetManager appWidgetManager, int appWidgetId, Bundle newOptions) {
+        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions);
+        final Context appCtx = context.getApplicationContext();
+        final PendingResult result = goAsync();
+        EXECUTOR.execute(() -> {
+            try {
+                WidgetSnapshot snap = fetchSnapshot(appCtx);
                 updateAllWidgets(appCtx, snap);
             } finally {
                 result.finish();
@@ -111,10 +145,11 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         EXECUTOR.execute(() -> {
             try {
                 String baseUrl = getBaseUrl(appCtx);
+                String pin = getWebPin(appCtx);
                 if (path != null && !path.isEmpty() && !"/refresh".equals(path)) {
-                    httpGet(baseUrl + path, 4500);
+                    httpGet(baseUrl + path, pin, 4500);
                 }
-                WidgetSnapshot snap = fetchSnapshot(baseUrl);
+                WidgetSnapshot snap = fetchSnapshot(appCtx);
                 updateAllWidgets(appCtx, snap);
             } finally {
                 result.finish();
@@ -125,7 +160,7 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
     public static void refreshAsync(Context context, Runnable onDone) {
         final Context appCtx = context.getApplicationContext();
         EXECUTOR.execute(() -> {
-            WidgetSnapshot snap = fetchSnapshot(getBaseUrl(appCtx));
+            WidgetSnapshot snap = fetchSnapshot(appCtx);
             updateAllWidgets(appCtx, snap);
             if (onDone != null) {
                 onDone.run();
@@ -141,14 +176,20 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
             return;
         }
         Bitmap art = (snap.online && snap.isPlaying) ? fetchAlbumArtCached(snap.imageUrl) : null;
-        RemoteViews views = buildRemoteViews(context, snap, art);
         for (int id : ids) {
+            Bundle opts = manager.getAppWidgetOptions(id);
+            int minH = opts != null ? opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 140) : 140;
+            boolean isTall = minH >= TALL_THRESHOLD_DP;
+            RemoteViews views = buildRemoteViews(context, snap, art, isTall);
             manager.updateAppWidget(id, views);
         }
     }
 
-    private static RemoteViews buildRemoteViews(Context context, WidgetSnapshot snap, Bitmap art) {
-        RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.widget_matrix);
+    private static RemoteViews buildRemoteViews(Context context, WidgetSnapshot snap, Bitmap art, boolean isTall) {
+        RemoteViews views = new RemoteViews(
+                context.getPackageName(),
+                isTall ? R.layout.widget_matrix_tall : R.layout.widget_matrix
+        );
 
         int contrastCol = snap.online ? snap.contrastRgb : DEFAULT_CONTRAST_RGB;
         int albumCol = snap.online ? snap.albumRgb : DEFAULT_ALBUM_RGB;
@@ -157,13 +198,15 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         int albumText = liftReadable(albumCol);
         int accentText = liftReadable(accentCol);
 
-        // Layer 0: Blurred album cover + dual Album/Contrast glow & gradient border
+        // Layer 0: Smooth Gaussian-like blurred album cover + dual Album/Contrast glow & gradient border
+        int cardW = 360;
+        int cardH = isTall ? 280 : 210;
         views.setImageViewBitmap(
                 R.id.bg_card,
-                renderCardBackground(art, albumCol, contrastCol, snap.online, snap.sleeping)
+                renderCardBackground(cardW, cardH, art, albumCol, contrastCol, snap.online, snap.sleeping)
         );
 
-        // Hero thumbnail: crisp rounded album cover or glowing matrix vinyl emblem
+        // Hero thumbnail: sharp rounded album cover or glowing matrix vinyl emblem
         views.setImageViewBitmap(
                 R.id.album_art,
                 renderHeroThumbnail(art, albumCol, contrastCol, snap.isPlaying && art != null, snap.sleeping)
@@ -174,13 +217,16 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         views.setTextViewText(R.id.subtitle_text, snap.buildSubtitle());
         views.setImageViewResource(R.id.status_dot, snap.online ? R.drawable.dot_online : R.drawable.dot_offline);
         views.setTextViewText(R.id.meta_text, snap.buildMeta());
-        views.setTextColor(R.id.meta_text, snap.sleeping ? Color.parseColor("#FCA5A5") : accentText);
+        int metaColor = snap.pinRequired
+                ? Color.parseColor("#FBBF24")
+                : (snap.sleeping ? Color.parseColor("#FCA5A5") : accentText);
+        views.setTextColor(R.id.meta_text, metaColor);
 
         // Night Dim toggle pill
         boolean nightOn = snap.online && snap.nightDimEnabled;
         if (nightOn) {
-            views.setImageViewBitmap(R.id.bg_btn_night, renderPillBitmap(104, 38, NIGHT_INDIGO_RGB, true, null));
-            views.setTextViewText(R.id.txt_btn_night, snap.nightDimActive ? "\u263E Night On" : "\u263E Night");
+            views.setImageViewBitmap(R.id.bg_btn_night, renderPillBitmap(104, 36, NIGHT_INDIGO_RGB, true, null));
+            views.setTextViewText(R.id.txt_btn_night, snap.nightDimActive ? "\u263E On" : "\u263E Night");
             views.setTextColor(R.id.txt_btn_night, Color.parseColor("#E0E7FF"));
         } else {
             views.setImageViewResource(R.id.bg_btn_night, R.drawable.pill_idle);
@@ -190,17 +236,17 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
 
         // Sleep / Power pill
         if (snap.online && snap.sleeping) {
-            views.setImageViewBitmap(R.id.bg_btn_sleep, renderPillBitmap(120, 34, SLEEP_RED_RGB, true, null));
-            views.setTextViewText(R.id.txt_btn_sleep, "Wake Up");
+            views.setImageViewBitmap(R.id.bg_btn_sleep, renderPillBitmap(112, 32, SLEEP_RED_RGB, true, null));
+            views.setTextViewText(R.id.txt_btn_sleep, "Wake");
             views.setTextColor(R.id.txt_btn_sleep, Color.parseColor("#FEE2E2"));
         } else {
             views.setImageViewResource(R.id.bg_btn_sleep, R.drawable.pill_idle);
-            views.setTextViewText(R.id.txt_btn_sleep, "Power Off");
+            views.setTextViewText(R.id.txt_btn_sleep, isTall ? "Power Off" : "Off");
             views.setTextColor(R.id.txt_btn_sleep, Color.parseColor("#D4D4D8"));
         }
 
-        // Mode dock (active glows with live Contrast RGB)
-        Bitmap activeDockPill = renderPillBitmap(112, 42, contrastCol, true, null);
+        // Mode & Brightness docks (active glows with live Contrast RGB)
+        Bitmap activeDockPill = renderPillBitmap(104, 38, contrastCol, true, null);
         setDockPill(views, R.id.bg_mode_default, R.id.txt_mode_default,
                 snap.online && "default".equals(snap.displayMode), activeDockPill, contrastText);
         setDockPill(views, R.id.bg_mode_lyrics, R.id.txt_mode_lyrics,
@@ -210,7 +256,6 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         setDockPill(views, R.id.bg_mode_clock, R.id.txt_mode_clock,
                 snap.online && "clock".equals(snap.displayMode), activeDockPill, contrastText);
 
-        // Brightness dock (20 / 40 / 65 / 90)
         setDockPill(views, R.id.bg_b_20, R.id.txt_b_20,
                 snap.online && !snap.sleeping && snap.brightness == 20, activeDockPill, contrastText);
         setDockPill(views, R.id.bg_b_40, R.id.txt_b_40,
@@ -230,7 +275,7 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         setSwatchPill(views, R.id.bg_a_spotify, R.id.txt_a_spotify,
                 GREEN_RGB, snap.online && "spotify".equals(snap.accentName), Color.parseColor("#DCFCE7"), "#86EFAC");
 
-        // Tapping widget background, album art, or title opens MainActivity (embedded full webpage!)
+        // Header / backdrop opens MainActivity (embedded full webpage!)
         Intent appIntent = new Intent(context, MainActivity.class);
         appIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent appPi = PendingIntent.getActivity(
@@ -239,7 +284,7 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         views.setOnClickPendingIntent(R.id.album_art, appPi);
         views.setOnClickPendingIntent(R.id.hero_text, appPi);
 
-        // Button actions (FLAG_IMMUTABLE required on Android 12+)
+        // Common action bindings
         bindTap(context, views, R.id.btn_night, 101, "/night-dim?set=toggle");
         bindTap(context, views, R.id.btn_sleep, 102, "/sleep?set=toggle");
         bindTap(context, views, R.id.btn_refresh, 103, "/refresh");
@@ -259,6 +304,29 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         bindTap(context, views, R.id.btn_a_neon, 403, "/accent?set=neon");
         bindTap(context, views, R.id.btn_a_spotify, 404, "/accent?set=spotify");
 
+        // Tall 4th row: Lyrics Style + Clock Weather toggle
+        if (isTall) {
+            setDockPill(views, R.id.bg_ly_karaoke, R.id.txt_ly_karaoke,
+                    snap.online && "karaoke".equals(snap.lyricsStyle), activeDockPill, contrastText);
+            setDockPill(views, R.id.bg_ly_scroll, R.id.txt_ly_scroll,
+                    snap.online && "scroll".equals(snap.lyricsStyle), activeDockPill, contrastText);
+            setDockPill(views, R.id.bg_ly_pop, R.id.txt_ly_pop,
+                    snap.online && "pop".equals(snap.lyricsStyle), activeDockPill, contrastText);
+
+            if (snap.online && snap.clockWeatherEnabled) {
+                views.setImageViewBitmap(R.id.bg_wx_toggle, renderPillBitmap(104, 38, WEATHER_SKY_RGB, true, null));
+                views.setTextColor(R.id.txt_wx_toggle, Color.parseColor("#E0F2FE"));
+            } else {
+                views.setImageViewBitmap(R.id.bg_wx_toggle, null);
+                views.setTextColor(R.id.txt_wx_toggle, Color.parseColor("#D4D4D8"));
+            }
+
+            bindTap(context, views, R.id.btn_ly_karaoke, 501, "/lyrics-style?set=karaoke");
+            bindTap(context, views, R.id.btn_ly_scroll, 502, "/lyrics-style?set=scroll");
+            bindTap(context, views, R.id.btn_ly_pop, 503, "/lyrics-style?set=pop");
+            bindTap(context, views, R.id.btn_wx_toggle, 504, "/clock-weather-toggle?set=toggle");
+        }
+
         return views;
     }
 
@@ -276,7 +344,7 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
     private static void setSwatchPill(
             RemoteViews views, int bgId, int txtId, int swatchColor,
             boolean active, int activeTextColor, String idleTextHex) {
-        views.setImageViewBitmap(bgId, renderPillBitmap(112, 42, swatchColor, active, swatchColor));
+        views.setImageViewBitmap(bgId, renderPillBitmap(104, 38, swatchColor, active, swatchColor));
         views.setTextColor(txtId, active ? activeTextColor : Color.parseColor(idleTextHex));
     }
 
@@ -289,19 +357,108 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         views.setOnClickPendingIntent(viewId, pi);
     }
 
-    // ── Canvas Rendering Helpers (compact sizes for fast Binder IPC) ──
+    // ── True Smooth Gaussian-Like Blur (zero pixelation!) ──
+
+    private static Bitmap centerCropBitmap(Bitmap src, int targetW, int targetH) {
+        int sw = src.getWidth();
+        int sh = src.getHeight();
+        float srcRatio = (float) sw / sh;
+        float dstRatio = (float) targetW / targetH;
+        int cw = sw;
+        int ch = sh;
+        int x = 0;
+        int y = 0;
+        if (srcRatio > dstRatio) {
+            cw = Math.max(1, Math.round(sh * dstRatio));
+            x = (sw - cw) / 2;
+        } else {
+            ch = Math.max(1, Math.round(sw / dstRatio));
+            y = (sh - ch) / 2;
+        }
+        Bitmap cropped = Bitmap.createBitmap(src, x, y, cw, ch);
+        Bitmap scaled = Bitmap.createScaledBitmap(cropped, targetW, targetH, true);
+        if (cropped != src && cropped != scaled) {
+            cropped.recycle();
+        }
+        return scaled;
+    }
+
+    private static Bitmap smoothBlur(Bitmap src, int targetW, int targetH, int radius) {
+        Bitmap work = centerCropBitmap(src, targetW, targetH);
+        int w = work.getWidth();
+        int h = work.getHeight();
+        int[] pix = new int[w * h];
+        int[] tmp = new int[w * h];
+        work.getPixels(pix, 0, w, 0, 0, w, h);
+
+        // 3-pass separable box blur approximates a silky Gaussian blur in ~3ms with zero blocks.
+        for (int pass = 0; pass < 3; pass++) {
+            boxBlurHorizontal(pix, tmp, w, h, radius);
+            boxBlurVertical(tmp, pix, w, h, radius);
+        }
+
+        Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        out.setPixels(pix, 0, w, 0, 0, w, h);
+        work.recycle();
+        return out;
+    }
+
+    private static void boxBlurHorizontal(int[] src, int[] dst, int w, int h, int radius) {
+        int span = radius * 2 + 1;
+        for (int y = 0; y < h; y++) {
+            int row = y * w;
+            int rSum = 0, gSum = 0, bSum = 0;
+            for (int i = -radius; i <= radius; i++) {
+                int cx = Math.max(0, Math.min(w - 1, i));
+                int c = src[row + cx];
+                rSum += (c >> 16) & 0xFF;
+                gSum += (c >> 8) & 0xFF;
+                bSum += c & 0xFF;
+            }
+            for (int x = 0; x < w; x++) {
+                dst[row + x] = 0xFF000000 | ((rSum / span) << 16) | ((gSum / span) << 8) | (bSum / span);
+                int removeX = Math.max(0, Math.min(w - 1, x - radius));
+                int addX = Math.max(0, Math.min(w - 1, x + radius + 1));
+                int cRem = src[row + removeX];
+                int cAdd = src[row + addX];
+                rSum += ((cAdd >> 16) & 0xFF) - ((cRem >> 16) & 0xFF);
+                gSum += ((cAdd >> 8) & 0xFF) - ((cRem >> 8) & 0xFF);
+                bSum += (cAdd & 0xFF) - (cRem & 0xFF);
+            }
+        }
+    }
+
+    private static void boxBlurVertical(int[] src, int[] dst, int w, int h, int radius) {
+        int span = radius * 2 + 1;
+        for (int x = 0; x < w; x++) {
+            int rSum = 0, gSum = 0, bSum = 0;
+            for (int i = -radius; i <= radius; i++) {
+                int cy = Math.max(0, Math.min(h - 1, i));
+                int c = src[cy * w + x];
+                rSum += (c >> 16) & 0xFF;
+                gSum += (c >> 8) & 0xFF;
+                bSum += c & 0xFF;
+            }
+            for (int y = 0; y < h; y++) {
+                dst[y * w + x] = 0xFF000000 | ((rSum / span) << 16) | ((gSum / span) << 8) | (bSum / span);
+                int removeY = Math.max(0, Math.min(h - 1, y - radius));
+                int addY = Math.max(0, Math.min(h - 1, y + radius + 1));
+                int cRem = src[removeY * w + x];
+                int cAdd = src[addY * w + x];
+                rSum += ((cAdd >> 16) & 0xFF) - ((cRem >> 16) & 0xFF);
+                gSum += ((cAdd >> 8) & 0xFF) - ((cRem >> 8) & 0xFF);
+                bSum += (cAdd & 0xFF) - (cRem & 0xFF);
+            }
+        }
+    }
 
     private static Bitmap renderCardBackground(
-            Bitmap art, int albumColor, int contrastColor, boolean online, boolean sleeping) {
-        final int w = 340;
-        final int h = 220;
+            int w, int h, Bitmap art, int albumColor, int contrastColor, boolean online, boolean sleeping) {
         final float r = 24f;
-
         Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(out);
         RectF rect = new RectF(0, 0, w, h);
 
-        // Clip rounded card mask
         Bitmap content = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
         Canvas cc = new Canvas(content);
 
@@ -312,23 +469,22 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
                 Color.rgb(18, 18, 24), Color.rgb(9, 9, 12), Shader.TileMode.CLAMP));
         cc.drawRect(rect, basePaint);
 
-        // Blurred album cover backdrop when playing
+        // Smooth Gaussian-like blurred album cover backdrop
         if (art != null && !sleeping) {
-            Bitmap tiny = Bitmap.createScaledBitmap(art, 22, 16, true);
-            Bitmap blurred = Bitmap.createScaledBitmap(tiny, w, h, true);
-            Paint artPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
-            artPaint.setAlpha(155);
-            cc.drawBitmap(blurred, 0, 0, artPaint);
-            tiny.recycle();
+            int blurH = Math.max(64, Math.round(108f * h / w));
+            Bitmap blurred = smoothBlur(art, 108, blurH, 9);
+            Paint artPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+            artPaint.setAlpha(180);
+            cc.drawBitmap(blurred, new Rect(0, 0, blurred.getWidth(), blurred.getHeight()), rect, artPaint);
             blurred.recycle();
         }
 
         // Dual atmospheric glow: Album RGB (top-left) + Contrast RGB (bottom-right)
-        int topAlpha = sleeping ? 40 : (art != null ? 95 : 80);
-        int botAlpha = sleeping ? 35 : (art != null ? 105 : 95);
+        int topAlpha = sleeping ? 40 : (art != null ? 90 : 82);
+        int botAlpha = sleeping ? 35 : (art != null ? 98 : 96);
         Paint glow1 = new Paint(Paint.ANTI_ALIAS_FLAG);
         glow1.setShader(new RadialGradient(
-                w * 0.16f, h * 0.18f, w * 0.72f,
+                w * 0.14f, h * 0.18f, w * 0.72f,
                 withAlpha(albumColor, topAlpha), Color.TRANSPARENT, Shader.TileMode.CLAMP));
         cc.drawRect(rect, glow1);
 
@@ -338,16 +494,16 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
                 withAlpha(contrastColor, botAlpha), Color.TRANSPARENT, Shader.TileMode.CLAMP));
         cc.drawRect(rect, glow2);
 
-        // Moody legibility scrim so text & pills always pop
+        // Smooth legibility scrim
         Paint scrim = new Paint(Paint.ANTI_ALIAS_FLAG);
         scrim.setShader(new LinearGradient(
                 0, 0, 0, h,
-                Color.argb(art != null ? 115 : 80, 8, 8, 12),
-                Color.argb(art != null ? 190 : 155, 7, 7, 10),
+                Color.argb(art != null ? 105 : 75, 8, 8, 12),
+                Color.argb(art != null ? 175 : 150, 7, 7, 10),
                 Shader.TileMode.CLAMP));
         cc.drawRect(rect, scrim);
 
-        // Round-rect clip via SRC_IN
+        // Rounded clip
         Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         maskPaint.setColor(Color.WHITE);
         canvas.drawRoundRect(rect, r, r, maskPaint);
@@ -359,11 +515,10 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
         border.setStyle(Paint.Style.STROKE);
         border.setStrokeWidth(2.6f);
-        int b1 = online ? withAlpha(contrastColor, sleeping ? 110 : 210) : Color.argb(120, 90, 90, 105);
-        int b2 = online ? withAlpha(albumColor, sleeping ? 90 : 210) : Color.argb(110, 70, 70, 85);
+        int b1 = online ? withAlpha(contrastColor, sleeping ? 110 : 215) : Color.argb(120, 90, 90, 105);
+        int b2 = online ? withAlpha(albumColor, sleeping ? 90 : 215) : Color.argb(110, 70, 70, 85);
         border.setShader(new LinearGradient(0, 0, w, h, b1, b2, Shader.TileMode.CLAMP));
-        RectF inset = new RectF(1.4f, 1.4f, w - 1.4f, h - 1.4f);
-        canvas.drawRoundRect(inset, r - 1f, r - 1f, border);
+        canvas.drawRoundRect(new RectF(1.4f, 1.4f, w - 1.4f, h - 1.4f), r - 1f, r - 1f, border);
 
         return out;
     }
@@ -383,7 +538,6 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
             canvas.drawRoundRect(rect, r, r, p);
             scaled.recycle();
         } else {
-            // Sleek glowing vinyl/matrix emblem when idle or sleeping
             Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
             bg.setShader(new LinearGradient(
                     0, 0, size, size,
@@ -422,7 +576,6 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
             canvas.drawCircle(cx, cy, 4f, hole);
         }
 
-        // Subtle luminous rim
         Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
         rim.setStyle(Paint.Style.STROKE);
         rim.setStrokeWidth(2.4f);
@@ -443,18 +596,18 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         RectF inset = new RectF(1.2f, 1.2f, w - 1.2f, h - 1.2f);
 
         Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        fill.setColor(active ? withAlpha(tintColor, 82) : Color.argb(56, 0, 0, 0));
+        fill.setColor(active ? withAlpha(tintColor, 85) : Color.argb(58, 0, 0, 0));
         canvas.drawRoundRect(inset, r, r, fill);
 
         Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         stroke.setStyle(Paint.Style.STROKE);
-        stroke.setStrokeWidth(active ? 2.2f : 1.3f);
+        stroke.setStrokeWidth(active ? 2.2f : 1.2f);
         stroke.setColor(active ? withAlpha(tintColor, 235) : Color.argb(58, 255, 255, 255));
         canvas.drawRoundRect(inset, r, r, stroke);
 
         if (dotColor != null) {
-            float dotR = active ? 6.2f : 5.4f;
-            float dx = 14f;
+            float dotR = active ? 5.6f : 4.8f;
+            float dx = 12f;
             float dy = h / 2f;
             Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
             dot.setColor(dotColor | 0xFF000000);
@@ -462,9 +615,9 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
             if (active) {
                 Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
                 halo.setStyle(Paint.Style.STROKE);
-                halo.setStrokeWidth(1.5f);
-                halo.setColor(Color.argb(210, 255, 255, 255));
-                canvas.drawCircle(dx, dy, dotR + 1.2f, halo);
+                halo.setStrokeWidth(1.4f);
+                halo.setColor(Color.argb(215, 255, 255, 255));
+                canvas.drawCircle(dx, dy, dotR + 1.1f, halo);
             }
         }
         return out;
@@ -522,7 +675,7 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
             if (raw == null) {
                 return null;
             }
-            Bitmap small = Bitmap.createScaledBitmap(raw, 160, 160, true);
+            Bitmap small = Bitmap.createScaledBitmap(raw, 180, 180, true);
             if (small != raw) {
                 raw.recycle();
             }
@@ -538,17 +691,23 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         }
     }
 
-    public static WidgetSnapshot fetchSnapshot(String baseUrl) {
-        String body = httpGet(baseUrl + "/api/widget", 4500);
-        if (body == null) {
+    public static WidgetSnapshot fetchSnapshot(Context context) {
+        String baseUrl = getBaseUrl(context);
+        String pin = getWebPin(context);
+        HttpResult res = httpGet(baseUrl + "/api/widget", pin, 4500);
+        if (res.code == 401) {
+            return WidgetSnapshot.pinLocked();
+        }
+        if (res.body == null) {
             return WidgetSnapshot.offline();
         }
         try {
-            JSONObject obj = new JSONObject(body);
+            JSONObject obj = new JSONObject(res.body);
             WidgetSnapshot s = new WidgetSnapshot();
             s.online = true;
             s.displayMode = obj.optString("display_mode", "default");
             s.effectiveMode = obj.optString("effective_mode", "");
+            s.lyricsStyle = obj.optString("lyrics_style", "scroll");
             s.brightness = obj.optInt("brightness", 65);
             s.effectiveBrightness = obj.optInt("effective_brightness", s.brightness);
             s.nightDimEnabled = obj.optBoolean("night_dim_enabled", false);
@@ -571,7 +730,16 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         }
     }
 
-    private static String httpGet(String urlStr, int timeoutMs) {
+    private static class HttpResult {
+        int code;
+        String body;
+        HttpResult(int code, String body) {
+            this.code = code;
+            this.body = body;
+        }
+    }
+
+    private static HttpResult httpGet(String urlStr, String pin, int timeoutMs) {
         HttpURLConnection conn = null;
         try {
             URL url = new URL(urlStr);
@@ -580,9 +748,15 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
             conn.setUseCaches(false);
+            if (pin != null && !pin.isEmpty()) {
+                conn.setRequestProperty("X-Matrix-Pin", pin);
+            }
             int code = conn.getResponseCode();
+            if (code == 401) {
+                return new HttpResult(401, null);
+            }
             if (code < 200 || code >= 300) {
-                return null;
+                return new HttpResult(code, null);
             }
             InputStream is = conn.getInputStream();
             BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
@@ -592,9 +766,9 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
                 sb.append(line);
             }
             br.close();
-            return sb.toString();
+            return new HttpResult(code, sb.toString());
         } catch (Exception e) {
-            return null;
+            return new HttpResult(-1, null);
         } finally {
             if (conn != null) {
                 conn.disconnect();
@@ -604,8 +778,10 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
 
     public static class WidgetSnapshot {
         public boolean online = false;
+        public boolean pinRequired = false;
         public String displayMode = "default";
         public String effectiveMode = "";
+        public String lyricsStyle = "scroll";
         public int brightness = 65;
         public int effectiveBrightness = 65;
         public boolean nightDimEnabled = false;
@@ -627,7 +803,16 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
             return new WidgetSnapshot();
         }
 
+        public static WidgetSnapshot pinLocked() {
+            WidgetSnapshot s = new WidgetSnapshot();
+            s.pinRequired = true;
+            return s;
+        }
+
         public String buildTitle() {
+            if (pinRequired) {
+                return "PIN required";
+            }
             if (!online) {
                 return "SpotifyMatrix";
             }
@@ -644,6 +829,9 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         }
 
         public String buildSubtitle() {
+            if (pinRequired) {
+                return "Tap widget to unlock";
+            }
             if (!online) {
                 return "Tap to open control panel";
             }
@@ -657,8 +845,11 @@ public class MatrixWidgetProvider extends AppWidgetProvider {
         }
 
         public String buildMeta() {
+            if (pinRequired) {
+                return "Enter PIN in app";
+            }
             if (!online) {
-                return "Offline \u00b7 check Tailscale";
+                return "Offline \u00b7 check connection";
             }
             if (sleeping) {
                 return "Display off";

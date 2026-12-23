@@ -7,6 +7,8 @@ import collections
 import colorsys
 import datetime
 import functools
+import hashlib
+import hmac
 from io import BytesIO
 import json
 import math
@@ -352,6 +354,8 @@ PERSISTING_ENDPOINTS: frozenset[str] = frozenset({
     "/brightness",
     "/sleep",
     "/night-dim",
+    "/lyrics-style",
+    "/clock-weather-toggle",
     "/accent",
 })
 
@@ -5463,7 +5467,14 @@ async function unlock(e) {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({pin: document.getElementById('pin').value})
   });
-  if (res.ok) { location.reload(); }
+  if (res.ok) {
+    try {
+      if (window.MatrixAndroid && typeof window.MatrixAndroid.savePin === 'function') {
+        window.MatrixAndroid.savePin(document.getElementById('pin').value);
+      }
+    } catch (err) {}
+    location.reload();
+  }
   else { document.getElementById('err').textContent = 'Incorrect PIN'; }
 }
 </script>
@@ -5681,8 +5692,12 @@ def start_control_server(
     outer_display = display
     outer_args = args
     outer_spotify = spotify
-    web_pin = str(getattr(args, "web_pin", "") or "")
-    session_token = secrets.token_hex(16) if web_pin else ""
+    web_pin = str(getattr(args, "web_pin", "") or os.environ.get("WEB_PIN", "") or "").strip()
+    session_token = (
+        hmac.new(web_pin.encode("utf-8"), b"spotifymatrix-pin-session-v1", hashlib.sha256).hexdigest()[:32]
+        if web_pin
+        else ""
+    )
 
     class ControlPanelHandler(BaseHTTPRequestHandler):
         def _is_authenticated(self) -> bool:
@@ -5851,6 +5866,38 @@ def start_control_server(
                     "night_dim_active": active_now,
                     "effective_brightness": eff,
                 })
+            elif parsed.path == "/lyrics-style":
+                params = urllib.parse.parse_qs(parsed.query)
+                val_ls = params.get("set", [""])[0].strip().lower()
+                if val_ls not in ("karaoke", "scroll", "pop"):
+                    self._send_json({"error": "Use ?set=karaoke|scroll|pop"}, 400)
+                    return
+                with outer_lock:
+                    outer_state.lyrics_style = val_ls
+                log(f"Lyrics style set to '{val_ls}' via URL")
+                self._send_json({"ok": True, "lyrics_style": val_ls})
+            elif parsed.path == "/clock-weather-toggle":
+                params = urllib.parse.parse_qs(parsed.query)
+                val_cw = params.get("set", [""])[0].strip().lower()
+                with outer_lock:
+                    if val_cw == "toggle":
+                        outer_state.clock_weather_enabled = not outer_state.clock_weather_enabled
+                    elif val_cw in ("on", "true", "1"):
+                        outer_state.clock_weather_enabled = True
+                    elif val_cw in ("off", "false", "0"):
+                        outer_state.clock_weather_enabled = False
+                    else:
+                        self._send_json({"error": "Use ?set=on|off|toggle"}, 400)
+                        return
+                    enabled_now = outer_state.clock_weather_enabled
+                    if not enabled_now:
+                        outer_state.weather_temp = None
+                        outer_state.weather_code = None
+                        outer_state.weather_is_day = True
+                if weather_wake is not None and enabled_now:
+                    weather_wake.set()
+                log(f"Clock weather toggled to {enabled_now} via URL")
+                self._send_json({"ok": True, "enabled": enabled_now})
             elif parsed.path == "/accent":
                 params = urllib.parse.parse_qs(parsed.query)
                 val = params.get("set", [""])[0].strip().lower()
@@ -5952,7 +5999,7 @@ def start_control_server(
                     self.send_header("Cache-Control", "no-store")
                     self.send_header(
                         "Set-Cookie",
-                        f"matrix_pin={session_token}; Path=/; HttpOnly; SameSite=Lax",
+                        f"matrix_pin={session_token}; Max-Age=2592000; Path=/; HttpOnly; SameSite=Lax",
                     )
                     self.end_headers()
                     self.wfile.write(payload)
@@ -6909,6 +6956,9 @@ def run(args: argparse.Namespace) -> None:
         return
 
     load_dotenv()
+
+    if not args.web_pin:
+        args.web_pin = os.environ.get("WEB_PIN", "").strip()
 
     client_id = os.environ.get("SPOTIFY_CLIENT_ID")
     client_secret = os.environ.get("SPOTIFY_CLIENT_SECRET")

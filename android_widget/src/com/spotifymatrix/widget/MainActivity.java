@@ -9,6 +9,8 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -22,13 +24,31 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
 public class MainActivity extends Activity {
     private static final int FILE_CHOOSER_REQ = 7001;
 
     private WebView webView;
     private LinearLayout settingsBar;
     private EditText urlInput;
+    private EditText pinInput;
     private ValueCallback<Uri[]> filePathCallback;
+
+    private class PinBridge {
+        @JavascriptInterface
+        public void savePin(String pin) {
+            if (pin != null) {
+                MatrixWidgetProvider.saveWebPin(MainActivity.this, pin.trim());
+                MatrixWidgetProvider.refreshAsync(MainActivity.this, null);
+            }
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -39,14 +59,16 @@ public class MainActivity extends Activity {
         webView = findViewById(R.id.web_view);
         settingsBar = findViewById(R.id.settings_bar);
         urlInput = findViewById(R.id.edit_base_url);
+        pinInput = findViewById(R.id.edit_web_pin);
         urlInput.setText(MatrixWidgetProvider.getBaseUrl(this));
+        pinInput.setText(MatrixWidgetProvider.getWebPin(this));
 
         TextView pinBtn = findViewById(R.id.btn_pin_widget);
         pinBtn.setOnClickListener(v -> requestPinWidget());
 
         TextView reloadBtn = findViewById(R.id.btn_web_reload);
         reloadBtn.setOnClickListener(v -> {
-            loadControlPanel();
+            syncPinCookieAndLoad();
             MatrixWidgetProvider.refreshAsync(this, null);
         });
 
@@ -59,21 +81,23 @@ public class MainActivity extends Activity {
         Button saveBtn = findViewById(R.id.btn_save_url);
         saveBtn.setOnClickListener(v -> {
             MatrixWidgetProvider.saveBaseUrl(this, urlInput.getText().toString());
+            MatrixWidgetProvider.saveWebPin(this, pinInput.getText().toString());
             urlInput.setText(MatrixWidgetProvider.getBaseUrl(this));
             settingsBar.setVisibility(View.GONE);
             Toast.makeText(this, "Saved & loading panel", Toast.LENGTH_SHORT).show();
-            loadControlPanel();
+            syncPinCookieAndLoad();
             MatrixWidgetProvider.refreshAsync(this, null);
         });
 
         configureWebView();
-        loadControlPanel();
+        syncPinCookieAndLoad();
         MatrixWidgetProvider.refreshAsync(this, null);
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private void configureWebView() {
         webView.setBackgroundColor(Color.parseColor("#09090B"));
+        CookieManager.getInstance().setAcceptCookie(true);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
@@ -82,6 +106,8 @@ public class MainActivity extends Activity {
         ws.setUseWideViewPort(true);
         ws.setCacheMode(WebSettings.LOAD_DEFAULT);
 
+        webView.addJavascriptInterface(new PinBridge(), "MatrixAndroid");
+
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -89,7 +115,6 @@ public class MainActivity extends Activity {
                 String base = MatrixWidgetProvider.getBaseUrl(MainActivity.this);
                 String full = uri.toString();
                 if (full.startsWith(base)) {
-                    // Keep Pi panel, /logs, and /widget inside this app.
                     if (full.endsWith(".apk")) {
                         startActivity(new Intent(Intent.ACTION_VIEW, uri));
                         return true;
@@ -132,8 +157,43 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void loadControlPanel() {
-        webView.loadUrl(MatrixWidgetProvider.getBaseUrl(this) + "/");
+    private void syncPinCookieAndLoad() {
+        final String base = MatrixWidgetProvider.getBaseUrl(this);
+        final String pin = MatrixWidgetProvider.getWebPin(this);
+        if (pin == null || pin.isEmpty()) {
+            webView.loadUrl(base + "/");
+            return;
+        }
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(base + "/api/login");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(4500);
+                conn.setReadTimeout(4500);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                byte[] body = new JSONObject().put("pin", pin).toString().getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body);
+                }
+                if (conn.getResponseCode() == 200) {
+                    String setCookie = conn.getHeaderField("Set-Cookie");
+                    if (setCookie != null && !setCookie.isEmpty()) {
+                        CookieManager cm = CookieManager.getInstance();
+                        cm.setCookie(base, setCookie);
+                        cm.flush();
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+            runOnUiThread(() -> webView.loadUrl(base + "/"));
+        }).start();
     }
 
     private void showOfflinePage() {
@@ -145,7 +205,7 @@ public class MainActivity extends Activity {
                 + "a{display:inline-block;margin-top:16px;padding:11px 22px;border-radius:12px;background:#00dcdc33;"
                 + "border:1px solid #00dcdc;color:#67e8f9;text-decoration:none;font-weight:700;font-size:13px}</style></head>"
                 + "<body><div class='card'><h2>Can't reach matrixspot</h2>"
-                + "<p>Make sure <b>Tailscale VPN</b> is turned ON on your phone, then tap Retry.</p>"
+                + "<p>Check your internet connection (or server URL in &#9881;), then tap Retry.</p>"
                 + "<p style='font-size:11px;color:#71717a'>" + base + "</p>"
                 + "<a href='" + base + "/'>Retry</a></div></body></html>";
         webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
@@ -176,7 +236,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
-        // Sync any edits made inside the embedded webpage straight to the home-screen widget.
         MatrixWidgetProvider.refreshAsync(this, null);
     }
 
